@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use sap_http_session_initializer::cert;
 use sap_http_session_initializer::diag;
@@ -65,13 +65,23 @@ enum Command {
 /// The connection to test, as sapcli would describe it.
 #[derive(Args, Debug)]
 struct TestLoginArgs {
+    #[command(flatten)]
+    login: LoginArgs,
+}
+
+/// The options `test-login` and `generate-config` share, so a working
+/// `test-login` command line becomes a `generate-config` one by changing only
+/// the sub-command name. `--ashost` and `--client` are required for
+/// `test-login` (see [`cli_command`]).
+#[derive(Args, Debug)]
+struct LoginArgs {
     /// Host name of the SAP system
     #[arg(long)]
-    ashost: String,
+    ashost: Option<String>,
 
     /// SAP client, e.g. 100
     #[arg(long)]
-    client: String,
+    client: Option<String>,
 
     /// HTTPS port
     #[arg(long, default_value_t = 443)]
@@ -114,8 +124,32 @@ enum ConnectionType {
     Rest,
 }
 
+/// The clap command, with `--ashost` and `--client` required for
+/// `test-login`: [`LoginArgs`] declares them optional, because
+/// `generate-config` needs them only with `--with-connection`.
+fn cli_command() -> clap::Command {
+    Cli::command().mut_subcommand("test-login", |c| {
+        c.mut_arg("ashost", |a| a.required(true))
+            .mut_arg("client", |a| a.required(true))
+    })
+}
+
+/// Parse `args` (program name first) like `main` does, keeping the matches
+/// for `value_source`.
+#[cfg(test)]
+fn parse_cli<I, T>(args: I) -> Result<(Cli, clap::ArgMatches), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = cli_command().try_get_matches_from(args)?;
+    let cli = Cli::from_arg_matches(&matches)?;
+    Ok((cli, matches))
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let matches = cli_command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let test_login = matches!(cli.command, Some(Command::TestLogin(_)));
     diag::set_verbose(cli.verbose || test_login);
 
@@ -123,7 +157,7 @@ fn main() -> ExitCode {
         None => plugin(&cli),
         Some(Command::ListMyCerts) => list_my_certs(&cli),
         Some(Command::FindMyCerts { subject }) => find_my_certs(&cli, subject),
-        Some(Command::TestLogin(args)) => return test_login_command(&cli, args),
+        Some(Command::TestLogin(args)) => return test_login_command(&cli, &args.login),
         Some(Command::Version) => {
             println!("Version: {VERSION}");
             println!("Git branch: {GIT_BRANCH}");
@@ -161,7 +195,7 @@ fn plugin(cli: &Cli) -> Result<()> {
 }
 
 /// `test-login`: the request from the options, every stage on stderr.
-fn test_login_command(cli: &Cli, args: &TestLoginArgs) -> ExitCode {
+fn test_login_command(cli: &Cli, args: &LoginArgs) -> ExitCode {
     let request = match test_login_request(cli, args) {
         Ok(request) => request,
         Err(err) => {
@@ -194,7 +228,9 @@ fn test_login_command(cli: &Cli, args: &TestLoginArgs) -> ExitCode {
 
 /// The plugin request `test-login`'s options stand for, with the global
 /// options merged in.
-fn test_login_request(cli: &Cli, args: &TestLoginArgs) -> Result<PluginRequest> {
+fn test_login_request(cli: &Cli, args: &LoginArgs) -> Result<PluginRequest> {
+    let ashost = args.ashost.clone().context("--ashost is required")?;
+    let client = args.client.clone().context("--client is required")?;
     let mut parameters = PluginParameters::new();
     if let Some(subject) = &args.cert_subject {
         parameters.insert(PARAM_CERT_SUBJECT, subject.clone());
@@ -210,9 +246,9 @@ fn test_login_request(cli: &Cli, args: &TestLoginArgs) -> Result<PluginRequest> 
     Ok(PluginRequest {
         connection: Connection {
             proto: "https".to_string(),
-            ashost: args.ashost.clone(),
+            ashost,
             port: args.port.to_string(),
-            client: args.client.clone(),
+            client,
             conn_type: match args.conn_type {
                 ConnectionType::Adt => "adt",
                 ConnectionType::Rest => "rest",
@@ -401,12 +437,11 @@ mod tests {
     }
 
     fn test_login(args: &[&str]) -> Result<PluginRequest> {
-        let cli =
-            Cli::try_parse_from(["sap-http-session-initializer"].iter().chain(args).copied())?;
+        let (cli, _) = parse_cli(["sap-http-session-initializer"].iter().chain(args).copied())?;
         let Some(Command::TestLogin(test)) = &cli.command else {
             panic!("not test-login");
         };
-        test_login_request(&cli, test)
+        test_login_request(&cli, &test.login)
     }
 
     #[test]
@@ -473,8 +508,12 @@ mod tests {
         );
 
         // Required options, valid values only, and no --auth.
-        assert!(test_login(&["test-login", "--ashost", "h"]).is_err());
-        assert!(test_login(&["test-login", "--client", "100"]).is_err());
+        // clap enforces them (exit code 2), not test_login_request.
+        for args in [&["test-login", "--ashost", "h"], &["test-login", "--client", "100"]] {
+            let err = test_login(args).unwrap_err();
+            assert!(err.downcast_ref::<clap::Error>().is_some(), "{err}");
+            assert!(err.to_string().contains("required arguments"), "{err}");
+        }
         let base = ["test-login", "--ashost", "h", "--client", "100"];
         assert!(test_login(&[&base[..], &["--port", "fabulous"]].concat()).is_err());
         assert!(test_login(&[&base[..], &["--type", "philosophy"]].concat()).is_err());
