@@ -23,6 +23,18 @@ use rustls::{
 pub const SESSION_COOKIE: &str = "SAP_SESSIONID_FAB_100=VICTORIOUS%3D; path=/; secure; HttpOnly";
 pub const CONTEXT_COOKIE: &str = "sap-usercontext=sap-client=100; path=/";
 
+/// A port on 127.0.0.1 nothing listens on: connecting is refused. The port
+/// stays reserved while the returned socket lives (it is bound, but does not
+/// listen), so no concurrent test can start listening on it in between.
+pub fn closed_port() -> (socket2::Socket, u16) {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let any_port: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    socket.bind(&any_port.into()).unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    (socket, port)
+}
+
 /// A test CA and a server certificate for 127.0.0.1 / localhost signed by it.
 pub struct TestPki {
     pub ca_pem: String,

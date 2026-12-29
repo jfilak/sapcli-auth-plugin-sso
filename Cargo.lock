@@ -1228,6 +1228,7 @@ dependencies = [
  "security-framework-sys",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "time",
  "tokio",

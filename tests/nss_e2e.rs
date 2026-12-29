@@ -11,7 +11,6 @@
 mod support;
 
 use std::io::Write;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -354,11 +353,7 @@ fn warns_only_when_the_handshake_skipped_client_auth() {
     assert!(stderr.contains(WARNING), "{stderr}");
 
     // Nothing listens on the port: there was no handshake to judge.
-    let closed_port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_reserved, closed_port) = support::closed_port();
     let mut refused = request(&db, &server, &ca, JAKUB_RSA);
     refused["connection"]["port"] = closed_port.to_string().into();
     let output = plugin(&refused);
@@ -492,11 +487,7 @@ fn test_login_stops_at_the_failed_stage() {
         stderr
     };
 
-    let closed_port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_reserved, closed_port) = support::closed_port();
     let output = test_login(&db, closed_port, &ca, JAKUB_EC, &["--json"]);
     failed(
         &output,

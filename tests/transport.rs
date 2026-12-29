@@ -615,11 +615,7 @@ fn a_rejected_client_certificate_fails_at_the_request() {
 fn a_closed_port_fails_at_the_tcp_connection() {
     let pki = TestPki::new("Jakub's Fantastic Test CA");
     let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
-    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_reserved, closed_port) = support::closed_port();
 
     let mut req = request(&TestServer::start_without_client_auth(&pki, TLS13), None);
     req.url = format!("https://127.0.0.1:{closed_port}/sap/bc/adt/discovery?sap-client=100");
