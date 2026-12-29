@@ -164,19 +164,27 @@ pub fn validate_value(option: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A leading `~/`, or a bare `~`, replaced by `home`. Anything else, and
-/// everything without a `home`, unchanged.
-pub fn expand_home(path: &str, home: Option<&str>) -> String {
+/// A leading `~/`, or a bare `~`, replaced by `home`; with `windows` also
+/// `~\`, joined with `\` (`home` is then `%USERPROFILE%`). Anything else,
+/// and everything without a `home`, unchanged.
+pub fn expand_home(path: &str, home: Option<&str>, windows: bool) -> String {
     let Some(home) = home else {
         return path.to_string();
     };
     if path == "~" {
         return home.to_string();
     }
-    match path.strip_prefix("~/") {
-        Some(rest) if home.ends_with('/') => format!("{home}{rest}"),
-        Some(rest) => format!("{home}/{rest}"),
-        None => path.to_string(),
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\").filter(|_| windows));
+    let Some(rest) = rest else {
+        return path.to_string();
+    };
+    let separator = if windows { '\\' } else { '/' };
+    if home.ends_with(separator) || (windows && home.ends_with('/')) {
+        format!("{home}{rest}")
+    } else {
+        format!("{home}{separator}{rest}")
     }
 }
 
@@ -211,15 +219,16 @@ pub fn split_nss_prefix(value: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// `nss_db` with its path part `~`-expanded and made absolute by `absolute`;
-/// a prefix is kept, and none is added.
+/// `nss_db` with its path part `~`-expanded (`home` is `$HOME`: NSS is a
+/// Unix backend) and made absolute by `absolute`; a prefix is kept, and none
+/// is added.
 pub fn absolute_nss_db<E>(
     value: &str,
     home: Option<&str>,
     absolute: impl FnOnce(&str) -> Result<String, E>,
 ) -> Result<String, E> {
     let (prefix, path) = split_nss_prefix(value);
-    let path = absolute(&expand_home(path, home))?;
+    let path = absolute(&expand_home(path, home, false))?;
     Ok(match prefix {
         Some(prefix) => format!("{prefix}:{path}"),
         None => path,
@@ -329,28 +338,42 @@ pub fn location_warning(folder: &str, exe_name: &str, env: &LocationEnv) -> Stri
 /// expand inside double quotes, or that end them (`"`).
 const HAND_QUOTED: [char; 4] = ['"', '%', '$', '`'];
 
+/// The order in which the note names what needs quoting by hand.
+const NOTE_ORDER: [char; 5] = ['"', '%', '$', '`', '\\'];
+
+/// What in `value` double quotes do not protect in every shell: the
+/// [`HAND_QUOTED`] characters, and a backslash where it is an escape inside
+/// double quotes (POSIX `\\`, and a trailing one, which escapes the closing
+/// quote in POSIX shells and in Windows argument parsing). A single backslash
+/// elsewhere is literal inside double quotes everywhere.
+fn hand_quoted(value: &str) -> Vec<char> {
+    let mut found: Vec<char> = value.chars().filter(|c| HAND_QUOTED.contains(c)).collect();
+    if value.contains("\\\\") || value.ends_with('\\') {
+        found.push('\\');
+    }
+    found
+}
+
 /// `value` as an argument for cmd.exe, PowerShell and POSIX shells:
 /// double-quoted when it contains whitespace or a character special to one
-/// of them. The flag is set when double quotes are not enough (see
-/// [`HAND_QUOTED`]) and the user has to quote it by hand.
+/// of them (a backslash is one for POSIX shells: unquoted `a\b` is `ab`).
+/// The flag is set when double quotes are not enough (see [`hand_quoted`])
+/// and the user has to quote it by hand.
 pub fn shell_arg(value: &str) -> (String, bool) {
-    let special = |c: char| c.is_whitespace() || "&|<>^%()!;,'=`$@{}[]#~*?\"".contains(c);
+    let special = |c: char| c.is_whitespace() || "&|<>^%()!;,'=`$@{}[]#~*?\"\\".contains(c);
     let quoted = if value.is_empty() || value.contains(special) {
         format!("\"{value}\"")
     } else {
         value.to_string()
     };
-    (quoted, value.contains(HAND_QUOTED))
+    (quoted, !hand_quoted(value).is_empty())
 }
 
 /// The instructions printed to stderr after writing `file` (absolute).
 pub fn instructions(file: &str, config: &SapcliConfig) -> String {
     let mut found: Vec<char> = Vec::new();
-    let mut note = |value: &str| {
-        found.extend(value.chars().filter(|c| HAND_QUOTED.contains(c)));
-    };
     let mut arg = |value: &str| {
-        note(value);
+        found.extend(hand_quoted(value));
         shell_arg(value).0
     };
 
@@ -394,9 +417,11 @@ pub fn instructions(file: &str, config: &SapcliConfig) -> String {
             ));
         }
     }
-    note(file);
+    // Not hand_quoted: the backslashes of a Windows path, `\\server` included,
+    // are literal in cmd.exe and PowerShell, the shells such paths are for.
+    found.extend(file.chars().filter(|c| HAND_QUOTED.contains(c)));
 
-    let mut chars: Vec<String> = HAND_QUOTED
+    let mut chars: Vec<String> = NOTE_ORDER
         .iter()
         .filter(|c| found.contains(c))
         .map(char::to_string)
@@ -623,12 +648,22 @@ users:
     #[test]
     fn home_expansion() {
         let home = Some("/home/jakub");
-        assert_eq!(expand_home("~/x", home), "/home/jakub/x");
-        assert_eq!(expand_home("~", home), "/home/jakub");
-        assert_eq!(expand_home("~/x", Some("/")), "/x");
-        assert_eq!(expand_home("a/~/x", home), "a/~/x");
-        assert_eq!(expand_home("~user/x", home), "~user/x");
-        assert_eq!(expand_home("~/x", None), "~/x");
+        let unix = |path| expand_home(path, home, false);
+        assert_eq!(unix("~/x"), "/home/jakub/x");
+        assert_eq!(unix("~"), "/home/jakub");
+        assert_eq!(expand_home("~/x", Some("/"), false), "/x");
+        assert_eq!(unix("a/~/x"), "a/~/x");
+        assert_eq!(unix("~user/x"), "~user/x");
+        assert_eq!(unix(r"~\x"), r"~\x");
+        assert_eq!(expand_home("~/x", None, false), "~/x");
+
+        let profile = Some(r"C:\Users\jakub");
+        let windows = |path| expand_home(path, profile, true);
+        assert_eq!(windows(r"~\ca.pem"), r"C:\Users\jakub\ca.pem");
+        assert_eq!(windows("~/ca.pem"), r"C:\Users\jakub\ca.pem");
+        assert_eq!(windows("~"), r"C:\Users\jakub");
+        assert_eq!(expand_home(r"~\x", Some("C:\\"), true), r"C:\x");
+        assert_eq!(windows(r"C:\~\x"), r"C:\~\x");
     }
 
     #[test]
@@ -773,7 +808,9 @@ users:
         assert_eq!(shell_arg("my user"), ("\"my user\"".to_string(), false));
         assert_eq!(shell_arg("a&b"), ("\"a&b\"".to_string(), false));
         assert_eq!(shell_arg("a=b").0, "\"a=b\"");
-        for hand in ["say\"hi", "100%", "$x", "a`b"] {
+        // Unquoted, a POSIX shell would drop the backslash.
+        assert_eq!(shell_arg(r"a\b"), (r#""a\b""#.to_string(), false));
+        for hand in ["say\"hi", "100%", "$x", "a`b", r"a\\b", r"a\"] {
             assert!(shell_arg(hand).1, "{hand}");
             assert!(shell_arg(hand).0.starts_with('"'), "{hand}");
         }
@@ -849,6 +886,20 @@ Then switch to the new context:
             "\nNote: an argument above contains \", % and $; your shell may expand it even \
              inside double quotes, so quote it by hand.\n"
         ));
+
+        let mut cfg = config(None, None);
+        cfg.user.name = r"corp\\jakub".to_string();
+        let text = instructions(FILE, &cfg);
+        assert!(text.contains(r#"--user "corp\\jakub""#), "{text}");
+        assert!(text.ends_with(
+            "\nNote: an argument above contains \\; your shell may expand it even inside \
+             double quotes, so quote it by hand.\n"
+        ));
+        // A single backslash is safe inside the double quotes; so is a UNC path.
+        cfg.user.name = r"corp\jakub".to_string();
+        let text = instructions(r"\\server\share\sapcli-u.yml", &cfg);
+        assert!(text.contains(r#"--user "corp\jakub""#), "{text}");
+        assert!(!text.contains("Note:"), "{text}");
 
         let text = instructions("/home/100%.yml", &config(None, None));
         assert!(text.ends_with(

@@ -368,7 +368,7 @@ fn merge_parameters(request: &mut PluginParameters, cli: &PluginParameters) -> R
 struct GenerateEnv {
     cwd: PathBuf,
     exe: PathBuf,
-    /// For `~` in option paths.
+    /// For `~` in option paths: `$HOME`, on Windows `%USERPROFILE%`.
     home: Option<String>,
     location: LocationEnv,
 }
@@ -398,7 +398,11 @@ impl GenerateEnv {
         Ok(GenerateEnv {
             cwd: std::env::current_dir().context("cannot determine the current directory")?,
             exe: std::env::current_exe().context("cannot determine the path of this program")?,
-            home: std::env::var("HOME").ok().filter(|h| !h.is_empty()),
+            // Windows' home is %USERPROFILE%; HOME there, if set at all, is
+            // often an MSYS or Cygwin value.
+            home: std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .ok()
+                .filter(|h| !h.is_empty()),
             location,
         })
     }
@@ -606,7 +610,7 @@ fn check_value(option: &str, value: &str) -> Result<()> {
 
 /// `path` with `~` expanded, made absolute against `env.cwd`, as text.
 fn absolute_path(path: &str, env: &GenerateEnv) -> Result<String> {
-    let path = config_gen::expand_home(path, env.home.as_deref());
+    let path = config_gen::expand_home(path, env.home.as_deref(), env.location.windows);
     let absolute = std::path::absolute(env.cwd.join(&path))
         .with_context(|| format!("cannot make {path} absolute"))?;
     absolute.into_os_string().into_string().map_err(|path| {
@@ -617,7 +621,8 @@ fn absolute_path(path: &str, env: &GenerateEnv) -> Result<String> {
     })
 }
 
-/// A file option made absolute; a missing file adds a warning to `missing`.
+/// A file option made absolute; a missing file, or a path that is not a file
+/// (a directory), adds a warning to `missing`.
 fn file_option(
     option: &str,
     value: &str,
@@ -626,9 +631,14 @@ fn file_option(
 ) -> Result<String> {
     check_value(option, value)?;
     let absolute = absolute_path(value, env)?;
-    if !Path::new(&absolute).exists() {
+    let path = Path::new(&absolute);
+    if !path.exists() {
         missing.push(format!(
             "Warning: {option} {value} does not exist ({absolute})"
+        ));
+    } else if !path.is_file() {
+        missing.push(format!(
+            "Warning: {option} {value} is not a file ({absolute})"
         ));
     }
     Ok(absolute)
@@ -656,14 +666,13 @@ fn exists_message(path: &Path) -> String {
 }
 
 /// Write `content` to a new file `path`; an existing one only with `force`.
+///
+/// Without `force` the file is created with `create_new`, so a file that
+/// appears in the meantime is not overwritten either; if writing fails, the
+/// incomplete file is removed. With `force` the content goes to a temporary
+/// file next to `path` first, which then replaces `path` in one rename: an
+/// interrupted or failed write leaves the previous file as it was.
 fn write_new_file(path: &Path, content: &str, force: bool) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true);
-    if force {
-        options.create(true).truncate(true);
-    } else {
-        options.create_new(true);
-    }
     let cannot_write = |err: std::io::Error| {
         let cd = if cfg!(windows) {
             "cd %USERPROFILE%"
@@ -676,14 +685,35 @@ fn write_new_file(path: &Path, content: &str, force: bool) -> Result<()> {
             path.display()
         )
     };
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => bail!(exists_message(path)),
-        Err(err) => return Err(cannot_write(err)),
-    };
+    if !force {
+        return match create_and_write(path, content) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => bail!(exists_message(path)),
+            Err(err) => Err(cannot_write(err)),
+        };
+    }
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // On Windows, rename replaces an existing file too (MOVEFILE_REPLACE_EXISTING).
+    create_and_write(&temporary, content)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&temporary);
+            cannot_write(err)
+        })
+}
+
+/// Create the new file `path` (never an existing one) with `content`, synced
+/// to disk; on a write error the file is removed again.
+fn create_and_write(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(content.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(cannot_write)
+        .inspect_err(|_| {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        })
 }
 
 /// The options given explicitly that `generate-config` ignores, each with the
@@ -1311,6 +1341,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_directory_is_not_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("certs")).unwrap();
+        std::fs::write(dir.path().join("ca.pem"), "").unwrap();
+        let mut env = test_env();
+        env.cwd = dir.path().to_path_buf();
+        let plan_with = |file: &str| {
+            let (cli, _) = parse(&[
+                "generate-config",
+                "--with-user",
+                "u",
+                "--with-connection",
+                "c",
+                "--ashost",
+                "h",
+                "--client",
+                "1",
+                "--ssl-server-cert",
+                file,
+            ])
+            .unwrap();
+            plan_config(&cli, generate_args(&cli), &env)
+                .unwrap()
+                .warnings
+        };
+        let certs = std::path::absolute(dir.path().join("certs")).unwrap();
+        assert_eq!(
+            plan_with("certs"),
+            [format!(
+                "Warning: --ssl-server-cert certs is not a file ({})",
+                certs.display()
+            )]
+        );
+        assert!(plan_with("ca.pem").is_empty());
+    }
+
     #[cfg(nss_backend)]
     #[test]
     fn nss_options_are_made_absolute() {
@@ -1475,6 +1542,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "first\n");
         write_new_file(&file, "second\n", true).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "second\n");
+        // --force replaced it through a temporary file, which is gone.
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["out.yml"]);
+
+        // A failed --force write leaves what was there, and no temporary file.
+        let occupied = dir.join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        std::fs::write(occupied.join("keep"), "kept").unwrap();
+        let err = write_new_file(&occupied, "x", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("cannot write "), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("keep")).unwrap(),
+            "kept"
+        );
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["occupied", "out.yml"]);
+        std::fs::remove_dir_all(&occupied).unwrap();
 
         let mut env = test_env();
         env.cwd = dir.clone();
