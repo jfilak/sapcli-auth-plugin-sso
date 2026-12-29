@@ -470,10 +470,19 @@ pub(super) fn send(
         );
     }
 
-    // 5. Status and all Set-Cookie headers.
-    Ok(HttpResponse {
-        status: read_status(request.0)?,
-        set_cookies: read_cookies(request.0)?,
+    // 5. Status and all Set-Cookie headers. Failures before WinHttpSendRequest
+    // are left to the session, which reports them as Stage::Setup.
+    (|| -> Result<HttpResponse> {
+        Ok(HttpResponse {
+            status: read_status(request.0)?,
+            set_cookies: read_cookies(request.0)?,
+        })
+    })()
+    .inspect_err(|err| {
+        tracker.progress.fail(
+            Stage::Response,
+            &format!("{}: {err:#}", tracker.request_line),
+        )
     })
 }
 

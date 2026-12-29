@@ -244,9 +244,10 @@ fn login<S: IdentityStore>(
             &(Arc::clone(&tracked) as Arc<dyn Progress>),
         )
         .inspect_err(|err| {
-            // Every transport attributes its failures; this is the safety net.
+            // Every transport attributes the failures of its stages; what is
+            // left failed while preparing the request, before anything was sent.
             if !tracked.failed.load(Ordering::Relaxed) {
-                progress.fail(Stage::RequestSent, &format!("{err:#}"));
+                progress.fail(Stage::Setup, &format!("{err:#}"));
             }
         })?;
     let verdict = check_login(&response, progress.as_ref());
@@ -286,8 +287,9 @@ impl Progress for Tracked {
     }
 }
 
-/// A login succeeded if the server answered 2xx with at least one cookie.
-/// Reports the response and cookie stages (cookie *names* only).
+/// A login succeeded if the server answered 2xx with at least one cookie
+/// that sapcli gets, i.e. one [`cookie_response`] can parse. Reports the
+/// response and cookie stages (cookie *names* only).
 pub fn check_login(response: &HttpResponse, progress: &dyn Progress) -> Result<()> {
     let status = response.status;
     if !(200..300).contains(&status) {
@@ -300,10 +302,22 @@ pub fn check_login(response: &HttpResponse, progress: &dyn Progress) -> Result<(
         progress.fail(Stage::Cookies, detail);
         bail!("the server sent no session cookies");
     }
-    let names: Vec<&str> = response
+    let names: Vec<Option<String>> = response
         .set_cookies
         .iter()
-        .map(|line| cookie_name(line).unwrap_or("<malformed>"))
+        .map(|line| convert_cookie(line).ok().map(|cookie| cookie.name))
+        .collect();
+    if names.iter().all(Option::is_none) {
+        let detail = format!(
+            "none usable; the response has {} malformed Set-Cookie header(s)",
+            names.len()
+        );
+        progress.fail(Stage::Cookies, &detail);
+        bail!("the server sent no usable session cookies");
+    }
+    let names: Vec<&str> = names
+        .iter()
+        .map(|name| name.as_deref().unwrap_or("<malformed>"))
         .collect();
     progress.ok(Stage::Cookies, &names.join(", "));
     Ok(())
@@ -588,6 +602,76 @@ mod tests {
             no_cookies.stages(),
             vec![(Stage::Response, true), (Stage::Cookies, false)]
         );
+
+        // Malformed headers are dropped from the sapcli response, so they do
+        // not make a login.
+        let malformed = RecordingProgress::new();
+        let err = check_login(&response(200, &["no-equals-sign", "=nameless"]), &malformed)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "the server sent no usable session cookies");
+        assert_eq!(
+            malformed.stages(),
+            vec![(Stage::Response, true), (Stage::Cookies, false)]
+        );
+        assert_eq!(
+            malformed.failure().unwrap().detail,
+            "none usable; the response has 2 malformed Set-Cookie header(s)"
+        );
+        assert_eq!(
+            cookie_response(
+                &response(200, &["no-equals-sign", "=nameless"]).set_cookies,
+                now()
+            )
+            .content
+            .cookies
+            .len(),
+            0
+        );
+
+        // One usable cookie is enough; the others are named as malformed.
+        let mixed = RecordingProgress::new();
+        check_login(
+            &response(200, &["no-equals-sign", "sap-usercontext=x"]),
+            &mixed,
+        )
+        .unwrap();
+        assert_eq!(mixed.events()[1].detail, "<malformed>, sap-usercontext");
+    }
+
+    #[test]
+    fn unattributed_transport_errors_are_setup_failures() {
+        struct BrokenStore;
+        impl IdentityStore for BrokenStore {
+            type Identity = FakeIdentity;
+            fn open(_params: &PluginParameters) -> Result<Self> {
+                Ok(BrokenStore)
+            }
+            fn describe(&self) -> String {
+                "the broken store".to_string()
+            }
+            fn identities(&self) -> Result<Vec<FakeIdentity>> {
+                Ok(vec![FakeIdentity(CLIENT_AUTH)])
+            }
+            fn fetch_set_cookies(
+                &self,
+                _id: &FakeIdentity,
+                _req: &HttpRequest,
+                _progress: &Arc<dyn Progress>,
+            ) -> Result<HttpResponse> {
+                bail!("WinHttpOpen failed")
+            }
+        }
+        let recording = Arc::new(RecordingProgress::new());
+        let progress: Arc<dyn Progress> = recording.clone();
+        assert!(run::<BrokenStore>(&request(ADT_REQUEST), now(), &progress).is_err());
+        let failure = recording.failure().unwrap();
+        assert_eq!(failure.stage, Stage::Setup);
+        assert_eq!(failure.detail, "WinHttpOpen failed");
+    }
+
+    fn now() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_772_323_200).unwrap() // 2026-03-01
     }
 
     #[test]

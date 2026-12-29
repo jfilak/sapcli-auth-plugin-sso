@@ -17,7 +17,11 @@ pub enum Stage {
     Keystore,
     /// A usable certificate matching `cert_subject` was found.
     Certificate,
-    /// The proxy the request goes through (macOS, Linux: `HTTPS_PROXY`).
+    /// Preparing the HTTP request, before anything is sent. Reported only
+    /// when it fails.
+    Setup,
+    /// The proxy the request goes through (macOS, Linux: from the
+    /// environment, macOS also the system settings).
     Proxy,
     /// The server's (or proxy's) host name resolved to addresses.
     Dns,
@@ -45,6 +49,7 @@ impl Stage {
         match self {
             Stage::Keystore => "Keystore opened",
             Stage::Certificate => "Certificate found",
+            Stage::Setup => "HTTP request prepared",
             Stage::Proxy => "Proxy",
             Stage::Dns => "Host name resolved",
             Stage::Tcp => "TCP connection established",
@@ -75,12 +80,24 @@ pub trait Progress: fmt::Debug + Send + Sync {
     fn fail(&self, stage: Stage, detail: &str);
 }
 
-/// `[ OK ] Stage: detail` or `[FAIL] Stage: detail`.
+/// Where continuation lines start: under the stage name, like the hints.
+const CONTINUATION: &str = "\n       ";
+
+/// `[ OK ] Stage: detail` or `[FAIL] Stage: detail`. A detail of several
+/// lines (an error with a hint or a certificate listing) keeps them, indented
+/// under the stage, so every stage still starts its own `[ OK ]`/`[FAIL]`
+/// line.
 pub fn format_line(ok: bool, stage: Stage, detail: &str) -> String {
     let tag = if ok { "[ OK ]" } else { "[FAIL]" };
+    let detail = detail.trim_end();
     if detail.is_empty() {
         format!("{tag} {stage}")
     } else {
+        let detail = detail
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join(CONTINUATION);
         format!("{tag} {stage}: {detail}")
     }
 }
@@ -90,6 +107,10 @@ pub fn hint(stage: Stage, detail: &str) -> Option<String> {
     let text = match stage {
         Stage::Keystore => "Check the keystore; see \"Where the certificate lives\" in the README.",
         Stage::Certificate => "Run list-my-certs and pass one of its lines with --cert-subject.",
+        Stage::Setup => {
+            "Nothing was sent; check --ashost, --port and the auth parameter, and report the \
+             error if they are right."
+        }
         Stage::Proxy => return None,
         Stage::Dns => "Check the host name (--ashost), the VPN and the proxy settings.",
         Stage::Tcp => "Check the port (--port), the firewall and the VPN.",
@@ -134,7 +155,8 @@ fn lines(ok: bool, stage: Stage, detail: &str) -> String {
     let mut out = format_line(ok, stage, detail);
     if !ok {
         if let Some(hint) = hint(stage, detail) {
-            out.push_str("\n       Hint: ");
+            out.push_str(CONTINUATION);
+            out.push_str("Hint: ");
             out.push_str(&hint);
         }
     }
@@ -263,6 +285,21 @@ mod tests {
         assert_eq!(
             format_line(false, Stage::Tcp, "Connection refused (os error 111)"),
             "[FAIL] TCP connection established: Connection refused (os error 111)"
+        );
+        // An NSS error with the Firefox hint, a listing, CRLF line ends.
+        assert_eq!(
+            format_line(
+                false,
+                Stage::Keystore,
+                "The NSS database directory /x does not exist.\nFirefox profiles found:\r\n  \
+                 sql:/home/jakub/.mozilla/firefox/a.default\n"
+            ),
+            "[FAIL] Keystore opened: The NSS database directory /x does not exist.\n       \
+             Firefox profiles found:\n         sql:/home/jakub/.mozilla/firefox/a.default"
+        );
+        assert_eq!(
+            format_line(true, Stage::Tcp, "\n"),
+            "[ OK ] TCP connection established"
         );
     }
 
