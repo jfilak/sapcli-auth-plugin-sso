@@ -12,6 +12,21 @@
 //!
 //! Backends are named after the technology, not the OS, so FreeBSD and other
 //! Unixes use the NSS backend unchanged.
+//!
+//! ## Checking without interaction
+//!
+//! `generate-config` checks the certificate the plugin would select with
+//! [`IdentityStore::open`] and [`IdentityStore::identities_non_interactive`]
+//! only. That must never show a prompt or dialog: it never acquires a private
+//! key and never signs, and
+//!
+//! * Windows only enumerates `CurrentUser\MY` and queries certificate
+//!   properties, which never shows CSP or smart-card UI;
+//! * NSS has no interactive password callback at all; in check-only mode
+//!   (`nss::set_check_only`) a token that needs a PIN is reported as a
+//!   warning instead of an error;
+//! * the Keychain disables user interaction and skips items that need
+//!   authentication, so a locked keychain is reported instead of unlocked.
 
 use std::sync::Arc;
 
@@ -50,6 +65,13 @@ pub trait IdentityStore: Sized {
 
     /// Every certificate in the store that has an associated private key.
     fn identities(&self) -> Result<Vec<Self::Identity>>;
+
+    /// [`identities`](Self::identities) without any prompt or dialog: what
+    /// would need one (a locked keychain, a PIN) is skipped or an error. The
+    /// default is `identities`, for backends that never interact there.
+    fn identities_non_interactive(&self) -> Result<Vec<Self::Identity>> {
+        self.identities()
+    }
 
     /// Send `req` authenticated as `id` and return the status and the raw
     /// `Set-Cookie` header values. The transport reports its stages

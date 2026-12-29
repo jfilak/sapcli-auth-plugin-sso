@@ -46,6 +46,24 @@ static PASSWORD_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// then reports SEC_ERROR_BAD_PASSWORD, which would mislead.
 static PASSWORD_MISSING: AtomicBool = AtomicBool::new(false);
 
+/// Only checking the store (`generate-config`): password problems are
+/// warnings, because nothing fails because of them.
+static CHECK_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Report password problems as warnings (`true`) instead of errors.
+pub fn set_check_only(on: bool) {
+    CHECK_ONLY.store(on, Ordering::Relaxed);
+}
+
+/// The prefix of the password callback's messages.
+fn password_message_prefix() -> &'static str {
+    if CHECK_ONLY.load(Ordering::Relaxed) {
+        "Warning: cannot check the certificate: "
+    } else {
+        "error: "
+    }
+}
+
 /// Did a token need a password while `nss_password_file` was not set?
 pub(crate) fn password_was_missing() -> bool {
     PASSWORD_MISSING.load(Ordering::Relaxed)
@@ -369,16 +387,13 @@ fn password_from_file(token: &str, retry: bool) -> Option<String> {
         .clone();
     let Some(file) = file else {
         PASSWORD_MISSING.store(true, Ordering::Relaxed);
-        eprintln!(
-            "error: \"{token}\" needs a password or PIN, and this tool does not ask for \
-             it. Put it in a file (chmod 600) and name that file in the nss_password_file \
-             parameter."
-        );
+        eprintln!("{}", password_missing_message(token));
         return None;
     };
     if retry {
         eprintln!(
-            "error: the password in {} was not accepted by \"{token}\"",
+            "{}the password in {} was not accepted by \"{token}\"",
+            password_message_prefix(),
             file.display()
         );
         return None;
@@ -386,10 +401,18 @@ fn password_from_file(token: &str, retry: bool) -> Option<String> {
     match read_password_file(&file) {
         Ok(password) => Some(password),
         Err(err) => {
-            eprintln!("error: {err:#}");
+            eprintln!("{}{err:#}", password_message_prefix());
             None
         }
     }
+}
+
+fn password_missing_message(token: &str) -> String {
+    format!(
+        "{}\"{token}\" needs a password or PIN, and this tool does not ask for it. Put it in a \
+         file (chmod 600) and name that file in the nss_password_file parameter.",
+        password_message_prefix()
+    )
 }
 
 /// First line of the password file. Warns if others can read the file.
@@ -466,6 +489,23 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(read_password_file(&path).unwrap(), "WILL_WIN");
         assert!(read_password_file(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn password_problems_are_warnings_when_only_checking() {
+        assert!(
+            password_missing_message("Jakub's token")
+                .starts_with("error: \"Jakub's token\" needs a password or PIN")
+        );
+        set_check_only(true);
+        let message = password_missing_message("Jakub's token");
+        set_check_only(false);
+        assert!(
+            message.starts_with(
+                "Warning: cannot check the certificate: \"Jakub's token\" needs a password or PIN"
+            ),
+            "{message}"
+        );
     }
 
     #[test]

@@ -11,11 +11,12 @@ mod signer;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rustls::pki_types::CertificateDer;
 use security_framework::certificate::SecCertificate;
 use security_framework::identity::SecIdentity;
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit, Reference, SearchResult};
+use security_framework::os::macos::keychain::SecKeychain;
 use security_framework::policy::SecPolicy;
 use security_framework::trust::SecTrust;
 
@@ -30,6 +31,9 @@ use crate::transport::signing::KeystoreSigningKey;
 
 /// errSecItemNotFound
 const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+/// errSecInteractionNotAllowed: the search needed UI (unlocking the keychain)
+/// while user interaction was disabled.
+const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 
 /// The keychain search list.
 pub struct Store;
@@ -82,7 +86,9 @@ impl KeychainIdentity {
 }
 
 /// Search identities; `token` limits the search to CryptoTokenKit tokens.
-fn search(token: bool) -> Result<Vec<SecIdentity>> {
+/// Without `interactive`, items that need authentication are skipped
+/// (kSecUseAuthenticationUISkip).
+fn search(token: bool, interactive: bool) -> Result<Vec<SecIdentity>> {
     let mut options = ItemSearchOptions::new();
     options
         .class(ItemClass::identity())
@@ -91,10 +97,13 @@ fn search(token: bool) -> Result<Vec<SecIdentity>> {
     if token {
         options.access_group_token();
     }
+    if !interactive {
+        options.skip_authenticated_items(true);
+    }
     let results = match options.search() {
         Ok(results) => results,
         Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => return Ok(Vec::new()),
-        Err(err) => return Err(err).context("SecItemCopyMatching(identities) failed"),
+        Err(err) => return Err(search_error(err)),
     };
     Ok(results
         .into_iter()
@@ -105,22 +114,20 @@ fn search(token: bool) -> Result<Vec<SecIdentity>> {
         .collect())
 }
 
-impl IdentityStore for Store {
-    type Identity = KeychainIdentity;
-
-    fn open(_params: &PluginParameters) -> Result<Self> {
-        Ok(Store)
+fn search_error(err: security_framework::base::Error) -> anyhow::Error {
+    if err.code() == ERR_SEC_INTERACTION_NOT_ALLOWED {
+        anyhow!("the keychain is locked")
+    } else {
+        anyhow::Error::new(err).context("SecItemCopyMatching(identities) failed")
     }
+}
 
-    fn describe(&self) -> String {
-        "the keychain search list (including smart-card tokens)".to_string()
-    }
-
-    fn identities(&self) -> Result<Vec<KeychainIdentity>> {
+impl Store {
+    fn collect(&self, interactive: bool) -> Result<Vec<KeychainIdentity>> {
         let mut seen = HashSet::new();
         let mut identities = Vec::new();
         for from_token in [false, true] {
-            let found = match search(from_token) {
+            let found = match search(from_token, interactive) {
                 Ok(found) => found,
                 // Token search is a bonus: never fail the keychain because of it.
                 Err(err) if from_token => {
@@ -149,6 +156,31 @@ impl IdentityStore for Store {
             }
         }
         Ok(identities)
+    }
+}
+
+impl IdentityStore for Store {
+    type Identity = KeychainIdentity;
+
+    fn open(_params: &PluginParameters) -> Result<Self> {
+        Ok(Store)
+    }
+
+    fn describe(&self) -> String {
+        "the keychain search list (including smart-card tokens)".to_string()
+    }
+
+    fn identities(&self) -> Result<Vec<KeychainIdentity>> {
+        self.collect(true)
+    }
+
+    /// Neither the "unlock keychain" dialog nor a token PIN prompt: user
+    /// interaction is disabled for the search (re-enabled when the guard is
+    /// dropped), and items that need authentication are skipped.
+    fn identities_non_interactive(&self) -> Result<Vec<KeychainIdentity>> {
+        let _no_ui = SecKeychain::disable_user_interaction()
+            .context("cannot disable keychain user interaction")?;
+        self.collect(false)
     }
 
     fn fetch_set_cookies(
@@ -190,5 +222,25 @@ impl IdentityStore for Store {
              → Import Items, then check `security find-identity -v -p ssl-client`."
                 .to_string(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_locked_keychain_is_reported_as_such() {
+        let locked = security_framework::base::Error::from_code(ERR_SEC_INTERACTION_NOT_ALLOWED);
+        assert_eq!(
+            format!("{:#}", search_error(locked)),
+            "the keychain is locked"
+        );
+        let other = security_framework::base::Error::from_code(-25291); // errSecNotAvailable
+        let text = format!("{:#}", search_error(other));
+        assert!(
+            text.starts_with("SecItemCopyMatching(identities) failed: "),
+            "{text}"
+        );
     }
 }
