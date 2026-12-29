@@ -13,8 +13,11 @@
 //! Backends are named after the technology, not the OS, so FreeBSD and other
 //! Unixes use the NSS backend unchanged.
 
+use std::sync::Arc;
+
 use anyhow::Result;
 
+use crate::progress::Progress;
 use crate::protocol::PluginParameters;
 use crate::session::{HttpRequest, HttpResponse};
 
@@ -49,8 +52,15 @@ pub trait IdentityStore: Sized {
     fn identities(&self) -> Result<Vec<Self::Identity>>;
 
     /// Send `req` authenticated as `id` and return the status and the raw
-    /// `Set-Cookie` header values.
-    fn fetch_set_cookies(&self, id: &Self::Identity, req: &HttpRequest) -> Result<HttpResponse>;
+    /// `Set-Cookie` header values. The transport reports its stages
+    /// (name resolution through the HTTP request) to `progress`, including
+    /// the stage that failed when it returns an error.
+    fn fetch_set_cookies(
+        &self,
+        id: &Self::Identity,
+        req: &HttpRequest,
+        progress: &Arc<dyn Progress>,
+    ) -> Result<HttpResponse>;
 
     /// Advice printed when the store holds no certificate with a private key.
     fn hint_when_empty(&self) -> Option<String> {

@@ -25,6 +25,7 @@ use rustls::pki_types::CertificateDer;
 use self::signer::NssKey;
 use super::{Identity, IdentityStore};
 use crate::cert;
+use crate::progress::{Progress, Stage};
 use crate::protocol::{PARAM_NSS_DB, PARAM_NSS_PASSWORD_FILE, PluginParameters};
 use crate::session::{HttpRequest, HttpResponse};
 use crate::transport::rustls::{ClientIdentity, fetch_set_cookies};
@@ -221,16 +222,25 @@ impl IdentityStore for Store {
         Ok(identities)
     }
 
-    fn fetch_set_cookies(&self, id: &NssIdentity, req: &HttpRequest) -> Result<HttpResponse> {
-        let info = cert::parse(&id.der)?;
-        let key = NssKey::find(id.cert, Arc::clone(&id.nss))?;
-        let key = KeystoreSigningKey::new(Arc::new(key), &info.key)?;
+    fn fetch_set_cookies(
+        &self,
+        id: &NssIdentity,
+        req: &HttpRequest,
+        progress: &Arc<dyn Progress>,
+    ) -> Result<HttpResponse> {
+        let key = (|| {
+            let info = cert::parse(&id.der)?;
+            let key = NssKey::find(id.cert, Arc::clone(&id.nss))?;
+            KeystoreSigningKey::new(Arc::new(key), &info.key)
+        })()
+        .inspect_err(|err| progress.fail(Stage::Signed, &format!("{err:#}")))?;
         fetch_set_cookies(
             ClientIdentity {
                 chain: id.chain(),
                 key: Arc::new(key),
             },
             req,
+            progress,
         )
     }
 

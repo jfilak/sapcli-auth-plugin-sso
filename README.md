@@ -105,6 +105,115 @@ newest is used.
 
 Add `--verbose` to any command for details (issuer, validity, key type, the
 TLS handshake). On Linux, `--nss-db <DIR>` selects the NSS database.
+`test-login` (below) tries a login with the connection given as options.
+
+### Testing configuration
+
+`test-login` logs in exactly as sapcli would, with the connection given as
+command-line options, and prints one line per stage, so you can see where a
+login fails. Use the values of your sapcli connection:
+
+Windows (cmd.exe or PowerShell):
+
+```bat
+sap-http-session-initializer.exe test-login --ashost cool-dev-abap.example.org --port 50001 --client 100 --cert-subject "CN=jakub@thefilaks.net, O=tinkers"
+```
+
+macOS, Linux:
+
+```bash
+sap-http-session-initializer test-login --ashost cool-dev-abap.example.org --port 50001 \
+    --client 100 --cert-subject "CN=jakub@thefilaks.net, O=tinkers"
+```
+
+```
+[ OK ] Keystore opened: NSS database sql:/home/jakub/.local/share/pki/nssdb
+[ OK ] Certificate found: CN=jakub@thefilaks.net, O=tinkers (valid until 2027-06-30)
+[ OK ] Host name resolved: cool-dev-abap.example.org -> 10.20.30.40
+[ OK ] Server requested a client certificate
+[ OK ] Server certificate trusted: CN=cool-dev-abap.example.org (issuer CN=Corp CA)
+[ OK ] Handshake signed with the private key: RSA_PSS_SHA256
+[ OK ] HTTP request sent: GET https://cool-dev-abap.example.org:50001/sap/bc/adt/discovery?sap-client=100
+[ OK ] HTTP response received: 200
+[ OK ] Session cookies received: SAP_SESSIONID_XYZ_100, sap-usercontext
+Login succeeded.
+```
+
+The login succeeds if the server answers 2xx with at least one session cookie.
+Otherwise the failed stage is marked `[FAIL]` with the error and a hint, e.g.
+
+```
+[FAIL] HTTP response received: 401
+       Hint: The certificate is probably not mapped to an SAP user, or not issued by a CA the server accepts (see --verbose "Acceptable CA"). See Troubleshooting in the README.
+Login failed.
+```
+
+and the command exits with a non-zero status. On Windows, WinHTTP reports the
+name resolution, the TCP connection (`TCP connection established: <IP>`) and
+the request; a server certificate is only reported when it is not trusted. On
+macOS and Linux the proxy from `HTTPS_PROXY` is shown, if set. `test-login`
+implies `--verbose`, so the other lines are details (acceptable CAs, the TLS
+handshake). All of it goes to stderr; cookie values are never printed.
+
+Options (only `--ashost` and `--client` are required):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--ashost <HOST>` | | Host name of the SAP system |
+| `--client <CLIENT>` | | SAP client |
+| `--port <PORT>` | `443` | HTTPS port |
+| `--cert-subject <SUBJECT>` | | As the `cert_subject` parameter |
+| `--ssl-server-cert <FILE>` | | As sapcli's `ssl_server_cert` (macOS, Linux) |
+| `--no-verify` | | As sapcli's `verify: false`; for diagnosis only |
+| `--type adt\|rest` | `adt` | `adt` sends GET, `rest` sends HEAD |
+| `--path <PATH>` | `/sap/bc/adt/discovery` | Path of the request |
+| `--nss-db <DIR>`, `--nss-password-file <FILE>` | | As the `nss_db` and `nss_password_file` parameters (Linux) |
+| `--json` | | Also print the plugin response to stdout, **including the cookie values** |
+
+#### Advanced: a request on standard input
+
+Without a command the binary runs as the plugin, exactly as sapcli starts it:
+it reads the request (JSON) from stdin and prints the cookies (JSON) to
+stdout. To feed it a request by hand, write the connection to a file, e.g.
+`config.json`:
+
+```json
+{
+  "connection": {
+    "proto": "https",
+    "ashost": "cool-dev-abap.example.org",
+    "port": "50001",
+    "client": "100",
+    "type": "adt",
+    "path": "/sap/bc/adt/discovery",
+    "sysnr": null,
+    "verify": true,
+    "ssl_server_cert": null
+  },
+  "parameters": {
+    "cert_subject": "CN=jakub@thefilaks.net, O=tinkers"
+  }
+}
+```
+
+and pipe it in:
+
+```bat
+:: cmd.exe
+type config.json | sap-http-session-initializer.exe
+```
+
+```powershell
+# PowerShell
+Get-Content config.json | .\sap-http-session-initializer.exe
+```
+
+```bash
+# macOS, Linux
+sap-http-session-initializer < config.json
+```
+
+Add `--verbose` to see the stage lines there too.
 
 ## Where the certificate lives
 
@@ -141,8 +250,17 @@ TLS handshake). On Linux, `--nss-db <DIR>` selects the NSS database.
 
 ## Troubleshooting
 
+`test-login` (see [Testing configuration](#testing-configuration)) shows the
+stage a login fails in; the entries below name it.
+
+- **`[FAIL] Host name resolved`:** the host name in `ashost` is unknown. Check
+  the spelling, the VPN, and the proxy settings (behind a proxy the name
+  resolved may be the proxy's).
+- **`[FAIL] TCP connection established`** (connection refused or timed out):
+  check the port, the firewall and the VPN.
 - **"the server did not request a client certificate during the TLS
-  handshake"** (macOS, Linux): the server may ask for the certificate only
+  handshake"** (macOS, Linux; `test-login` shows no `Server requested a client
+  certificate` line): the server may ask for the certificate only
   after the handshake (TLS 1.2 renegotiation or TLS 1.3 post-handshake
   authentication), which works with Windows/WinHTTP but not with the macOS
   and Linux builds. Check it with OpenSSL ≥ 1.1.1 (not macOS's LibreSSL):
@@ -158,14 +276,21 @@ TLS handshake). On Linux, `--nss-db <DIR>` selects the NSS database.
   lines, means the server asks late. Please open an issue with the output.
   This is check S2 of the complete checklist in `cross-platform-support.md`,
   section 12.1.
-- **`invalid peer certificate: UnknownIssuer`** (macOS, Linux): the server's
-  CA is not trusted. Install the corporate root CA into the system trust
-  store or point `ssl_server_cert` at it; use `verify: false` only for
+- **`invalid peer certificate: UnknownIssuer`** (macOS, Linux; `[FAIL] Server
+  certificate trusted`): the server's CA is not trusted. Install the corporate
+  root CA into the system trust store or point `ssl_server_cert`
+  (`--ssl-server-cert`) at it; use `verify: false` (`--no-verify`) only for
   temporary diagnosis because it disables server certificate checks. Note that
   macOS and Linux require the host name in the server certificate's
-  subjectAltName; Windows also accepts it in the CN.
-- **The server answers 401/403:** it did not accept the certificate. Check with
-  `--verbose` which CAs the server accepts ("Acceptable CA").
+  subjectAltName; Windows also accepts it in the CN. On Windows the same stage
+  names the problem (unknown CA, CN invalid, date invalid, revoked); import a
+  corporate CA in certmgr.msc → Trusted Root Certification Authorities.
+- **The server answers 401/403** (`[FAIL] HTTP response received: 401`): it
+  did not accept the certificate, usually because it is not mapped to an SAP
+  user. Check with `--verbose` which CAs the server accepts ("Acceptable CA").
+- **`[FAIL] HTTP request sent` with a TLS alert** (macOS, Linux): the server
+  closed the connection after the handshake, which usually means it rejected
+  the client certificate; check "Acceptable CA" as above.
 - **"the server redirected to another origin"** (macOS, Linux): redirects are
   followed only to the same scheme, host and port, so the client certificate
   is never offered to a server you did not configure. Point the connection

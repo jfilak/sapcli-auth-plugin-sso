@@ -376,3 +376,144 @@ fn warns_only_when_the_handshake_skipped_client_auth() {
     assert!(stderr.contains("UnknownIssuer"), "{stderr}");
     assert!(!stderr.contains(WARNING), "{stderr}");
 }
+
+/// `test-login` against `port`, with the connection given as options.
+fn test_login(db: &NssDb, port: u16, ca: &Path, subject: &str, extra: &[&str]) -> Output {
+    let port = port.to_string();
+    let mut args = vec![
+        "test-login",
+        "--ashost",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--client",
+        "100",
+        "--cert-subject",
+        subject,
+        "--ssl-server-cert",
+        ca.to_str().unwrap(),
+        "--nss-db",
+    ];
+    let spec = db.spec();
+    args.push(&spec);
+    let password_file = db.password_file.as_ref().map(|f| f.to_str().unwrap());
+    if let Some(file) = &password_file {
+        args.extend(["--nss-password-file", file]);
+    }
+    Command::new(BINARY)
+        .args(args)
+        .args(extra)
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "needs certutil (nss-tools / libnss3-tools); run: cargo test -- --include-ignored"]
+fn test_login_reports_every_stage() {
+    let db = NssDb::new(certutil(), Some("Jakub-is-VICTORIOUS"));
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let ca = pki.write_ca(db.dir.path());
+    let server = TestServer::start(&pki, db.cert("jakub-rsa"), &all_schemes(), TLS13);
+
+    let output = test_login(&db, server.port, &ca, JAKUB_RSA, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "test-login failed:\n{stderr}");
+    assert!(output.stdout.is_empty(), "stdout without --json");
+    let expected = [
+        format!("[ OK ] Keystore opened: NSS database {}", db.spec()),
+        format!("[ OK ] Certificate found: {JAKUB_RSA} (valid until "),
+        "[ OK ] Host name resolved: 127.0.0.1 (an IP address".to_string(),
+        "[ OK ] Server requested a client certificate".to_string(),
+        "[ OK ] Server certificate trusted: CN=cool-dev-abap.example.org (issuer CN=Jakub's \
+         Fantastic Test CA)"
+            .to_string(),
+        "[ OK ] Handshake signed with the private key: RSA_PSS_SHA256".to_string(),
+        format!(
+            "[ OK ] HTTP request sent: GET https://127.0.0.1:{}/sap/bc/adt/discovery?sap-client=100",
+            server.port
+        ),
+        "[ OK ] HTTP response received: 200".to_string(),
+        "[ OK ] Session cookies received: SAP_SESSIONID_FAB_100, sap-usercontext".to_string(),
+        "Login succeeded.".to_string(),
+    ];
+    let mut rest = stderr.as_ref();
+    for line in &expected {
+        let at = rest
+            .find(line.as_str())
+            .unwrap_or_else(|| panic!("missing, or out of order: {line}\n{stderr}"));
+        rest = &rest[at + line.len()..];
+    }
+    assert!(!stderr.contains("[FAIL]"), "{stderr}");
+    assert!(!stderr.contains("VICTORIOUS"), "{stderr}");
+    // Implies --verbose.
+    assert!(stderr.contains("Opening NSS database"), "{stderr}");
+
+    // --json: the plugin response on stdout, the stages still on stderr.
+    let output = test_login(&db, server.port, &ca, JAKUB_RSA, &["--json"]);
+    assert_cookies(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Login succeeded."));
+
+    // Plugin mode prints no stages without --verbose ...
+    let output = plugin(&request(&db, &server, &ca, JAKUB_RSA));
+    assert_cookies(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("[ OK ]"), "{stderr}");
+    // ... and does with it.
+    let output = plugin_with_args(&["--verbose"], &request(&db, &server, &ca, JAKUB_RSA));
+    assert_cookies(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[ OK ] Session cookies received"),
+        "{stderr}"
+    );
+}
+
+#[test]
+#[ignore = "needs certutil (nss-tools / libnss3-tools); run: cargo test -- --include-ignored"]
+fn test_login_stops_at_the_failed_stage() {
+    let db = NssDb::new(certutil(), None);
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let ca = pki.write_ca(db.dir.path());
+    let server = TestServer::start(&pki, db.cert("jakub-ec"), &all_schemes(), TLS13);
+
+    let failed = |output: &Output, line: &str| {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{stderr}");
+        assert!(output.stdout.is_empty(), "{stderr}");
+        assert!(stderr.contains(line), "missing {line}:\n{stderr}");
+        assert!(stderr.contains("Hint: "), "{stderr}");
+        assert!(stderr.trim_end().ends_with("Login failed."), "{stderr}");
+        assert!(!stderr.contains("Error:"), "{stderr}");
+        stderr
+    };
+
+    let closed_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let output = test_login(&db, closed_port, &ca, JAKUB_EC, &["--json"]);
+    failed(
+        &output,
+        "[FAIL] TCP connection established: Connection refused",
+    );
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_ca = TestPki::new("Some Other CA").write_ca(other_dir.path());
+    let output = test_login(&db, server.port, &other_ca, JAKUB_EC, &[]);
+    let stderr = failed(&output, "[FAIL] Server certificate trusted: ");
+    assert!(stderr.contains("UnknownIssuer"), "{stderr}");
+    assert!(stderr.contains("--ssl-server-cert"), "{stderr}");
+
+    // The RSA certificate is not the one the server expects.
+    let output = test_login(&db, server.port, &ca, JAKUB_RSA, &[]);
+    failed(&output, "[FAIL] HTTP request sent: GET https://127.0.0.1:");
+
+    let output = test_login(&db, server.port, &ca, "CN=Nobody at all", &[]);
+    failed(&output, "[FAIL] Certificate found: ");
+}

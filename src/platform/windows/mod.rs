@@ -9,10 +9,13 @@
 mod error;
 mod winhttp;
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use windows::Win32::Security::Cryptography::*;
 
 use super::{Identity, IdentityStore};
+use crate::progress::Progress;
 use crate::protocol::PluginParameters;
 use crate::session::{HttpRequest, HttpResponse};
 
@@ -160,8 +163,13 @@ impl IdentityStore for Store {
         Ok(identities)
     }
 
-    fn fetch_set_cookies(&self, id: &WindowsIdentity, req: &HttpRequest) -> Result<HttpResponse> {
-        winhttp::send(id, req)
+    fn fetch_set_cookies(
+        &self,
+        id: &WindowsIdentity,
+        req: &HttpRequest,
+        progress: &Arc<dyn Progress>,
+    ) -> Result<HttpResponse> {
+        winhttp::send(id, req, progress)
     }
 }
 

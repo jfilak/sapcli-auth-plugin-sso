@@ -6,7 +6,8 @@
 //! with the data to sign. [`KeystoreSigningKey`] forwards that call to a
 //! [`KeystoreKey`] (NSS, Keychain), so the key is never exported, and it only
 //! advertises the schemes the keystore says it can really perform: a token
-//! without RSA-PSS must not be offered for TLS 1.3.
+//! without RSA-PSS must not be offered for TLS 1.3. [`ReportingSigningKey`]
+//! reports the signature as a login stage.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use rustls::sign::{Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 
 use crate::cert::{EcCurve, KeyKind};
+use crate::progress::{Progress, Stage};
 
 /// The private-key operation a keystore backend provides.
 pub trait KeystoreKey: Debug + Send + Sync + 'static {
@@ -156,6 +158,72 @@ impl Signer for KeystoreSigner {
 
     fn scheme(&self) -> SignatureScheme {
         self.scheme
+    }
+}
+
+/// Wraps any signing key and reports the signature ([`Stage::Signed`]): the
+/// handshake signature is made, or cannot be.
+#[derive(Debug)]
+pub struct ReportingSigningKey {
+    inner: Arc<dyn SigningKey>,
+    progress: Arc<dyn Progress>,
+}
+
+impl ReportingSigningKey {
+    pub fn new(inner: Arc<dyn SigningKey>, progress: Arc<dyn Progress>) -> Self {
+        Self { inner, progress }
+    }
+}
+
+impl SigningKey for ReportingSigningKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        let Some(inner) = self.inner.choose_scheme(offered) else {
+            self.progress.fail(
+                Stage::Signed,
+                &format!(
+                    "the key cannot produce any signature scheme the server accepts ({offered:?})"
+                ),
+            );
+            return None;
+        };
+        Some(Box::new(ReportingSigner {
+            inner,
+            progress: Arc::clone(&self.progress),
+        }))
+    }
+
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.inner.public_key()
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.inner.algorithm()
+    }
+}
+
+#[derive(Debug)]
+struct ReportingSigner {
+    inner: Box<dyn Signer>,
+    progress: Arc<dyn Progress>,
+}
+
+impl Signer for ReportingSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        let scheme = self.inner.scheme();
+        match self.inner.sign(message) {
+            Ok(signature) => {
+                self.progress.ok(Stage::Signed, &format!("{scheme:?}"));
+                Ok(signature)
+            }
+            Err(err) => {
+                self.progress.fail(Stage::Signed, &err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn scheme(&self) -> SignatureScheme {
+        self.inner.scheme()
     }
 }
 

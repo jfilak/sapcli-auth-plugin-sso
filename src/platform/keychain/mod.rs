@@ -22,6 +22,7 @@ use security_framework::trust::SecTrust;
 use self::signer::KeychainKey;
 use super::{Identity, IdentityStore};
 use crate::cert;
+use crate::progress::{Progress, Stage};
 use crate::protocol::PluginParameters;
 use crate::session::{HttpRequest, HttpResponse};
 use crate::transport::rustls::{ClientIdentity, fetch_set_cookies};
@@ -150,27 +151,36 @@ impl IdentityStore for Store {
         Ok(identities)
     }
 
-    fn fetch_set_cookies(&self, id: &KeychainIdentity, req: &HttpRequest) -> Result<HttpResponse> {
-        let info = cert::parse(&id.der)?;
-        let key = id
-            .identity
-            .private_key()
-            .context("cannot get the private key of the keychain identity")?;
-        let key = KeychainKey {
-            key,
-            label: if id.from_token {
-                "smart-card token".to_string()
-            } else {
-                "keychain item".to_string()
-            },
-        };
-        let key = KeystoreSigningKey::new(Arc::new(key), &info.key)?;
+    fn fetch_set_cookies(
+        &self,
+        id: &KeychainIdentity,
+        req: &HttpRequest,
+        progress: &Arc<dyn Progress>,
+    ) -> Result<HttpResponse> {
+        let key = (|| {
+            let info = cert::parse(&id.der)?;
+            let key = id
+                .identity
+                .private_key()
+                .context("cannot get the private key of the keychain identity")?;
+            let key = KeychainKey {
+                key,
+                label: if id.from_token {
+                    "smart-card token".to_string()
+                } else {
+                    "keychain item".to_string()
+                },
+            };
+            KeystoreSigningKey::new(Arc::new(key), &info.key)
+        })()
+        .inspect_err(|err| progress.fail(Stage::Signed, &format!("{err:#}")))?;
         fetch_set_cookies(
             ClientIdentity {
                 chain: id.chain(),
                 key: Arc::new(key),
             },
             req,
+            progress,
         )
     }
 

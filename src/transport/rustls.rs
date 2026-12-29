@@ -14,15 +14,22 @@
 //!   [`redirect_policy`].
 //! * `SSLKEYLOGFILE` is honoured, so a failing handshake can be inspected in
 //!   Wireshark.
+//! * Login stages ([`crate::progress`]) come from the hooks the request runs
+//!   through: the DNS resolver, the server certificate verifier, the client
+//!   certificate resolver and the signer. A failure none of them saw is
+//!   attributed by [`failed_stage`].
 //!
 //! Limitation: rustls supports neither TLS 1.2 renegotiation nor TLS 1.3
 //! post-handshake authentication. The server must request the client
 //! certificate in the initial handshake (check S2 in `cross-platform-support.md`,
 //! section 12.1; the README's Troubleshooting has the command).
 
+use std::error::Error as StdError;
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -39,7 +46,9 @@ use rustls::{
 };
 use x509_parser::prelude::FromDer;
 
+use crate::progress::{Progress, Stage};
 use crate::session::{HttpRequest, HttpResponse, Method};
+use crate::transport::signing::ReportingSigningKey;
 
 /// Total time for one request. Generous on purpose: a keychain or PIN prompt
 /// can pop up in the middle of the TLS handshake.
@@ -57,10 +66,28 @@ pub struct ClientIdentity {
 }
 
 /// Send `req` authenticated as `id` and collect the `Set-Cookie` headers.
-pub fn fetch_set_cookies(id: ClientIdentity, req: &HttpRequest) -> Result<HttpResponse> {
-    let progress = Arc::new(HandshakeProgress::default());
-    let resolver = Arc::new(FixedClientCert::new(id, Arc::clone(&progress)));
-    let config = client_config(resolver, &progress, req)?;
+/// The stages are reported to `progress`; on an error, the one that failed.
+pub fn fetch_set_cookies(
+    id: ClientIdentity,
+    req: &HttpRequest,
+    progress: &Arc<dyn Progress>,
+) -> Result<HttpResponse> {
+    let tracker = Arc::new(Tracker::new(Arc::clone(progress)));
+    let id = ClientIdentity {
+        chain: id.chain,
+        key: Arc::new(ReportingSigningKey::new(
+            id.key,
+            Arc::clone(&tracker) as Arc<dyn Progress>,
+        )),
+    };
+    let resolver = Arc::new(FixedClientCert::new(id, Arc::clone(&tracker)));
+    let config = client_config(resolver, &tracker, req)
+        .inspect_err(|err| tracker.fail(Stage::ServerCert, &format!("{err:#}")))?;
+
+    let proxy = report_proxy(tracker.as_ref());
+    if !proxy {
+        report_ip_literal(tracker.as_ref(), &req.url);
+    }
 
     let client = reqwest::Client::builder()
         .tls_backend_preconfigured(config)
@@ -70,6 +97,7 @@ pub fn fetch_set_cookies(id: ClientIdentity, req: &HttpRequest) -> Result<HttpRe
         ))
         .timeout(REQUEST_TIMEOUT)
         .redirect(redirect_policy())
+        .dns_resolver(ReportingResolver(Arc::clone(&tracker)))
         .build()
         .context("cannot create the HTTP client")?;
 
@@ -90,7 +118,17 @@ pub fn fetch_set_cookies(id: ClientIdentity, req: &HttpRequest) -> Result<HttpRe
             value.set_sensitive(true);
             builder = builder.header(reqwest::header::AUTHORIZATION, value);
         }
-        let response = builder.send().await.map_err(|err| anyhow!(err))?;
+        let response = match builder.send().await {
+            Ok(response) => response,
+            Err(err) => {
+                tracker.report_error(&err, req);
+                return Err(anyhow!(err));
+            }
+        };
+        tracker.ok(
+            Stage::RequestSent,
+            &format!("{} {}", req.method.as_str(), req.url),
+        );
         let set_cookies = response
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
@@ -106,7 +144,7 @@ pub fn fetch_set_cookies(id: ClientIdentity, req: &HttpRequest) -> Result<HttpRe
     // Not judged by `result`: a server that asks late (renegotiation) often
     // closes the connection when the client cannot answer, so the request
     // fails exactly when this hint matters.
-    if progress.skipped_client_auth() {
+    if tracker.skipped_client_auth() {
         eprintln!(
             "warning: the server did not request a client certificate during the TLS \
              handshake. If it asks for one later (TLS 1.2 renegotiation or TLS 1.3 \
@@ -115,6 +153,107 @@ pub fn fetch_set_cookies(id: ClientIdentity, req: &HttpRequest) -> Result<HttpRe
         );
     }
     result.with_context(|| format!("{} {} failed", req.method.as_str(), req.url))
+}
+
+/// Report the proxy from `HTTPS_PROXY` / `https_proxy`, if one is set, without
+/// its user name and password. Returns whether one is set.
+fn report_proxy(progress: &dyn Progress) -> bool {
+    let Some((var, value)) = ["HTTPS_PROXY", "https_proxy"].into_iter().find_map(|var| {
+        Some((
+            var,
+            std::env::var(var).ok().filter(|v| !v.trim().is_empty())?,
+        ))
+    }) else {
+        return false;
+    };
+    progress.ok(
+        Stage::Proxy,
+        &format!("{} (from {var})", redact_proxy(value.trim())),
+    );
+    true
+}
+
+/// A proxy URL without credentials; reqwest also accepts it without a scheme.
+fn redact_proxy(value: &str) -> String {
+    let parsed = if value.contains("://") {
+        reqwest::Url::parse(value).ok()
+    } else {
+        reqwest::Url::parse(&format!("http://{value}")).ok()
+    };
+    match parsed.filter(|url| url.has_host()) {
+        Some(mut url) => {
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url.as_str().trim_end_matches('/').to_string()
+        }
+        None => "<unparsable, not shown>".to_string(),
+    }
+}
+
+/// reqwest does not resolve an IP address, so the resolver never reports
+/// one; say so instead.
+fn report_ip_literal(progress: &dyn Progress, url: &str) {
+    let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.host_str().map(String::from))
+    else {
+        return;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<IpAddr>().is_ok() {
+        progress.ok(
+            Stage::Dns,
+            &format!("{bare} (an IP address, nothing to resolve)"),
+        );
+    }
+}
+
+/// Which stage a failed request failed in, when no hook along the way has
+/// reported it: before the TLS handshake began and without a TLS error, it
+/// is the TCP connection (refused, unreachable, timed out); before the server
+/// certificate was verified, the handshake; after it, the request itself (a
+/// TLS alert there usually means the server rejected the client certificate).
+fn failed_stage(err: &(dyn StdError + 'static), tls_started: bool, server_verified: bool) -> Stage {
+    if !tls_started && find_tls_error(err).is_none() {
+        Stage::Tcp
+    } else if !server_verified {
+        Stage::Handshake
+    } else {
+        Stage::RequestSent
+    }
+}
+
+/// The rustls error in `err`'s source chain. tokio-rustls wraps it in an
+/// `io::Error`, whose `source()` skips it, hence `get_ref`.
+fn find_tls_error<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a rustls::Error> {
+    let mut next = Some(err);
+    while let Some(err) = next {
+        if let Some(tls) = err.downcast_ref::<rustls::Error>() {
+            return Some(tls);
+        }
+        if let Some(tls) = err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        {
+            return Some(tls);
+        }
+        next = err.source();
+    }
+    None
+}
+
+/// The innermost message of `err`: the actual cause, without the wrappers
+/// that repeat the URL.
+fn root_cause(err: &(dyn StdError + 'static)) -> String {
+    if let Some(tls) = find_tls_error(err) {
+        return tls.to_string();
+    }
+    let mut last = err;
+    while let Some(next) = last.source() {
+        last = next;
+    }
+    last.to_string()
 }
 
 /// Follow redirects only within the origin (scheme, host, port) of the
@@ -151,10 +290,10 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 }
 
 /// The rustls configuration for `req`, authenticating with `client_cert` and
-/// recording the handshake in `progress`.
+/// recording the handshake in `tracker`.
 fn client_config(
     client_cert: Arc<FixedClientCert>,
-    progress: &Arc<HandshakeProgress>,
+    tracker: &Arc<Tracker>,
     req: &HttpRequest,
 ) -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -188,7 +327,8 @@ fn client_config(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(RecordingVerifier {
             inner: verifier,
-            progress: Arc::clone(progress),
+            tracker: Arc::clone(tracker),
+            verify_tls: req.verify_tls,
         }))
         .with_client_cert_resolver(client_cert);
     config.key_log = Arc::new(KeyLogFile::new());
@@ -217,16 +357,36 @@ pub fn load_roots(path: &Path) -> Result<RootCertStore> {
 }
 
 /// How far the TLS handshake got, for the warning about a server that did not
-/// ask for the client certificate (check S2).
-#[derive(Debug, Default)]
-struct HandshakeProgress {
+/// ask for the client certificate (check S2) and for telling which stage a
+/// failed request failed in. Forwards the stage events to the user's
+/// [`Progress`], each success only once (a redirect may open another
+/// connection), and remembers whether a failure was reported.
+#[derive(Debug)]
+struct Tracker {
+    progress: Arc<dyn Progress>,
     /// The server certificate arrived and was accepted.
     server_verified: AtomicBool,
     /// The server asked for a client certificate.
     client_cert_requested: AtomicBool,
+    /// The server certificate verifier ran, with whatever result.
+    server_cert_seen: AtomicBool,
+    /// A hook reported a failure already.
+    failed: AtomicBool,
+    reported: Mutex<Vec<Stage>>,
 }
 
-impl HandshakeProgress {
+impl Tracker {
+    fn new(progress: Arc<dyn Progress>) -> Self {
+        Self {
+            progress,
+            server_verified: AtomicBool::new(false),
+            client_cert_requested: AtomicBool::new(false),
+            server_cert_seen: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            reported: Mutex::new(Vec::new()),
+        }
+    }
+
     /// The server did not ask for a client certificate in a handshake that got
     /// far enough to tell. rustls handles a CertificateRequest before it
     /// verifies the server certificate (TLS 1.3: CertificateRequest precedes
@@ -238,13 +398,52 @@ impl HandshakeProgress {
         self.server_verified.load(Ordering::Relaxed)
             && !self.client_cert_requested.load(Ordering::Relaxed)
     }
+
+    /// Report the stage `err` failed in, unless a hook already reported it.
+    fn report_error(&self, err: &reqwest::Error, req: &HttpRequest) {
+        if self.failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let tls_started = self.server_cert_seen.load(Ordering::Relaxed)
+            || self.client_cert_requested.load(Ordering::Relaxed);
+        let stage = failed_stage(
+            err,
+            tls_started,
+            self.server_verified.load(Ordering::Relaxed),
+        );
+        let cause = root_cause(err);
+        let detail = if stage == Stage::RequestSent {
+            format!("{} {}: {cause}", req.method.as_str(), req.url)
+        } else {
+            cause
+        };
+        self.fail(stage, &detail);
+    }
+}
+
+impl Progress for Tracker {
+    fn ok(&self, stage: Stage, detail: &str) {
+        let mut reported = self.reported.lock().unwrap_or_else(|e| e.into_inner());
+        if !reported.contains(&stage) {
+            reported.push(stage);
+            drop(reported);
+            self.progress.ok(stage, detail);
+        }
+    }
+
+    fn fail(&self, stage: Stage, detail: &str) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.progress.fail(stage, detail);
+    }
 }
 
 /// The real server certificate verifier, recording when it accepts the server.
 #[derive(Debug)]
 struct RecordingVerifier {
     inner: Arc<dyn ServerCertVerifier>,
-    progress: Arc<HandshakeProgress>,
+    tracker: Arc<Tracker>,
+    /// `false`: `inner` accepts anything, so say that nothing was checked.
+    verify_tls: bool,
 }
 
 impl ServerCertVerifier for RecordingVerifier {
@@ -256,14 +455,21 @@ impl ServerCertVerifier for RecordingVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let verified = self.inner.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        )?;
-        self.progress.server_verified.store(true, Ordering::Relaxed);
+        self.tracker.server_cert_seen.store(true, Ordering::Relaxed);
+        let verified = self
+            .inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .inspect_err(|err| self.tracker.fail(Stage::ServerCert, &err.to_string()))?;
+        self.tracker.server_verified.store(true, Ordering::Relaxed);
+        let mut detail = match crate::cert::parse(end_entity) {
+            Ok(info) => format!("{} (issuer {})", info.subject, info.issuer),
+            Err(_) => String::new(),
+        };
+        if !self.verify_tls {
+            detail.push_str(if detail.is_empty() { "" } else { ", " });
+            detail.push_str("NOT verified: verification is disabled");
+        }
+        self.tracker.ok(Stage::ServerCert, &detail);
         Ok(verified)
     }
 
@@ -302,14 +508,14 @@ impl ServerCertVerifier for RecordingVerifier {
 #[derive(Debug)]
 struct FixedClientCert {
     key: Arc<CertifiedKey>,
-    progress: Arc<HandshakeProgress>,
+    tracker: Arc<Tracker>,
 }
 
 impl FixedClientCert {
-    fn new(id: ClientIdentity, progress: Arc<HandshakeProgress>) -> Self {
+    fn new(id: ClientIdentity, tracker: Arc<Tracker>) -> Self {
         Self {
             key: Arc::new(CertifiedKey::new(id.chain, id.key)),
-            progress,
+            tracker,
         }
     }
 }
@@ -320,9 +526,10 @@ impl ResolvesClientCert for FixedClientCert {
         root_hint_subjects: &[&[u8]],
         sigschemes: &[SignatureScheme],
     ) -> Option<Arc<CertifiedKey>> {
-        self.progress
+        self.tracker
             .client_cert_requested
             .store(true, Ordering::Relaxed);
+        self.tracker.ok(Stage::ClientCertRequested, "");
         if crate::diag::verbose() {
             eprintln!(
                 "Server requested a client certificate; accepted signature schemes: {sigschemes:?}"
@@ -345,6 +552,52 @@ impl ResolvesClientCert for FixedClientCert {
 
     fn has_certs(&self) -> bool {
         true
+    }
+}
+
+/// The system resolver (`getaddrinfo` on a blocking thread, as reqwest's
+/// default resolver does), reporting what it finds. With a proxy, the name
+/// resolved is the proxy's.
+struct ReportingResolver(Arc<Tracker>);
+
+impl reqwest::dns::Resolve for ReportingResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let tracker = Arc::clone(&self.0);
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let lookup = host.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                (lookup.as_str(), 0)
+                    .to_socket_addrs()
+                    .map(Iterator::collect::<Vec<SocketAddr>>)
+            })
+            .await
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .and_then(|addrs| {
+                if addrs.is_empty() {
+                    Err(io::Error::new(io::ErrorKind::NotFound, "no addresses"))
+                } else {
+                    Ok(addrs)
+                }
+            });
+            match found {
+                Ok(addrs) => {
+                    let mut ips: Vec<String> = Vec::new();
+                    for ip in addrs.iter().map(|addr| addr.ip().to_string()) {
+                        if !ips.contains(&ip) {
+                            ips.push(ip);
+                        }
+                    }
+                    tracker.ok(Stage::Dns, &format!("{host} -> {}", ips.join(", ")));
+                    Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+                }
+                Err(err) => {
+                    tracker.fail(Stage::Dns, &format!("{host}: {err}"));
+                    Err(err.into())
+                }
+            }
+        })
     }
 }
 
@@ -407,5 +660,71 @@ mod tests {
         .unwrap();
         std::fs::write(&path, &der).unwrap();
         assert_eq!(load_roots(&path).unwrap().len(), 1);
+    }
+
+    /// An error with a source, like reqwest's wrappers.
+    #[derive(Debug)]
+    struct Wrapped(io::Error);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("error sending request for url (https://jakub.example.org/)")
+        }
+    }
+
+    impl StdError for Wrapped {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    #[test]
+    fn errors_are_attributed_to_their_stage() {
+        let refused = Wrapped(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "Connection refused (os error 111)",
+        ));
+        assert_eq!(failed_stage(&refused, false, false), Stage::Tcp);
+        assert_eq!(root_cause(&refused), "Connection refused (os error 111)");
+
+        // tokio-rustls hands rustls errors up inside an io::Error.
+        let alert = Wrapped(io::Error::other(rustls::Error::AlertReceived(
+            rustls::AlertDescription::HandshakeFailure,
+        )));
+        assert_eq!(failed_stage(&alert, false, false), Stage::Handshake);
+        assert_eq!(failed_stage(&alert, true, false), Stage::Handshake);
+        assert_eq!(root_cause(&alert), "received fatal alert: HandshakeFailure");
+
+        let rejected = Wrapped(io::Error::other(rustls::Error::AlertReceived(
+            rustls::AlertDescription::BadCertificate,
+        )));
+        assert_eq!(failed_stage(&rejected, true, true), Stage::RequestSent);
+        let closed = Wrapped(io::Error::from(io::ErrorKind::UnexpectedEof));
+        assert_eq!(failed_stage(&closed, true, true), Stage::RequestSent);
+    }
+
+    #[test]
+    fn proxy_credentials_are_not_shown() {
+        assert_eq!(
+            redact_proxy("http://jakub:VICTORIOUS@proxy.example.org:3128"),
+            "http://proxy.example.org:3128"
+        );
+        assert_eq!(
+            redact_proxy("proxy.example.org:3128"),
+            "http://proxy.example.org:3128"
+        );
+        assert_eq!(redact_proxy("http://[::1"), "<unparsable, not shown>");
+    }
+
+    #[test]
+    fn ip_addresses_need_no_lookup() {
+        let progress = crate::progress::RecordingProgress::new();
+        report_ip_literal(&progress, "https://127.0.0.1:44300/sap/bc/adt/discovery");
+        report_ip_literal(&progress, "https://[::1]:443/");
+        report_ip_literal(&progress, "https://cool-dev-abap.example.org/");
+        let events = progress.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].detail.starts_with("127.0.0.1 (an IP address"));
+        assert!(events[1].detail.starts_with("::1 "));
     }
 }

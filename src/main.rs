@@ -2,18 +2,23 @@
 //! session with a client certificate from the OS keystore.
 //!
 //! Without a subcommand it runs in plugin mode: a JSON request on stdin, the
-//! JSON cookie response on stdout, diagnostics on stderr.
+//! JSON cookie response on stdout, diagnostics on stderr. `test-login` takes
+//! the connection as options instead and reports every stage.
 
 use std::io::Read;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use sap_http_session_initializer::cert;
 use sap_http_session_initializer::diag;
 use sap_http_session_initializer::platform::{Identity, IdentityStore, NativeStore};
-use sap_http_session_initializer::protocol::{PluginParameters, PluginRequest};
+use sap_http_session_initializer::progress::{Progress, QuietProgress, StderrProgress};
+use sap_http_session_initializer::protocol::{
+    Connection, PARAM_CERT_SUBJECT, PluginParameters, PluginRequest,
+};
 use sap_http_session_initializer::session;
 use sap_http_session_initializer::{GIT_BRANCH, GIT_HASH, VERSION};
 
@@ -49,18 +54,76 @@ enum Command {
         /// The subject, as printed by list-my-certs
         subject: String,
     },
+    /// Log in to an SAP system and print the outcome of every stage
+    /// (keystore, certificate, DNS, TLS, HTTP, cookies) to stderr. Implies
+    /// --verbose.
+    TestLogin(TestLoginArgs),
     /// Print version information
     Version,
 }
 
+/// The connection to test, as sapcli would describe it.
+#[derive(Args, Debug)]
+struct TestLoginArgs {
+    /// Host name of the SAP system
+    #[arg(long)]
+    ashost: String,
+
+    /// SAP client, e.g. 100
+    #[arg(long)]
+    client: String,
+
+    /// HTTPS port
+    #[arg(long, default_value_t = 443)]
+    port: u16,
+
+    /// Subject of the certificate to use, as printed by list-my-certs
+    #[arg(long, value_name = "SUBJECT")]
+    cert_subject: Option<String>,
+
+    /// CA certificate(s), PEM or DER, to verify the server with instead of
+    /// the system trust store (macOS, Linux; ignored on Windows)
+    #[arg(long, value_name = "FILE")]
+    ssl_server_cert: Option<String>,
+
+    /// Do not verify the server certificate (for diagnosis only)
+    #[arg(long)]
+    no_verify: bool,
+
+    /// Connection type: adt sends GET, rest sends HEAD
+    #[arg(long = "type", value_name = "TYPE", value_enum, default_value_t = ConnectionType::Adt)]
+    conn_type: ConnectionType,
+
+    /// Path of the request
+    #[arg(long, default_value = "/sap/bc/adt/discovery")]
+    path: String,
+
+    /// File whose first line is the NSS database password or token PIN
+    #[cfg(nss_backend)]
+    #[arg(long, value_name = "FILE")]
+    nss_password_file: Option<String>,
+
+    /// Print the plugin response (JSON, with the cookie values) to stdout
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum ConnectionType {
+    Adt,
+    Rest,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    diag::set_verbose(cli.verbose);
+    let test_login = matches!(cli.command, Some(Command::TestLogin(_)));
+    diag::set_verbose(cli.verbose || test_login);
 
     let result = match &cli.command {
         None => plugin(&cli),
         Some(Command::ListMyCerts) => list_my_certs(&cli),
         Some(Command::FindMyCerts { subject }) => find_my_certs(&cli, subject),
+        Some(Command::TestLogin(args)) => return test_login_command(&cli, args),
         Some(Command::Version) => {
             println!("Version: {VERSION}");
             println!("Git branch: {GIT_BRANCH}");
@@ -91,9 +154,77 @@ fn plugin(cli: &Cli) -> Result<()> {
     eprintln!("Received request: {}", request.summary());
     merge_parameters(&mut request.parameters, &cli_parameters(cli))?;
 
-    let response = session::run_native(&request)?;
+    let progress: Arc<dyn Progress> = Arc::new(QuietProgress);
+    let response = session::run_native(&request, &progress)?;
     println!("{}", serde_json::to_string(&response)?);
     Ok(())
+}
+
+/// `test-login`: the request from the options, every stage on stderr.
+fn test_login_command(cli: &Cli, args: &TestLoginArgs) -> ExitCode {
+    let request = match test_login_request(cli, args) {
+        Ok(request) => request,
+        Err(err) => {
+            eprintln!("Error: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let progress = Arc::new(StderrProgress::new());
+    let reporter: Arc<dyn Progress> = progress.clone();
+    let result = session::test_login_native(&request, &reporter).and_then(|response| {
+        eprintln!("Login succeeded.");
+        if args.json {
+            println!("{}", serde_json::to_string(&response)?);
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // A failed stage has shown the error already.
+            if progress.failed() {
+                eprintln!("Login failed.");
+            } else {
+                eprintln!("Error: {err:#}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The plugin request `test-login`'s options stand for, with the global
+/// options merged in.
+fn test_login_request(cli: &Cli, args: &TestLoginArgs) -> Result<PluginRequest> {
+    let mut parameters = PluginParameters::new();
+    if let Some(subject) = &args.cert_subject {
+        parameters.insert(PARAM_CERT_SUBJECT, subject.clone());
+    }
+    #[cfg(nss_backend)]
+    if let Some(file) = &args.nss_password_file {
+        parameters.insert(
+            sap_http_session_initializer::protocol::PARAM_NSS_PASSWORD_FILE,
+            file.clone(),
+        );
+    }
+    merge_parameters(&mut parameters, &cli_parameters(cli))?;
+    Ok(PluginRequest {
+        connection: Connection {
+            proto: "https".to_string(),
+            ashost: args.ashost.clone(),
+            port: args.port.to_string(),
+            client: args.client.clone(),
+            conn_type: match args.conn_type {
+                ConnectionType::Adt => "adt",
+                ConnectionType::Rest => "rest",
+            }
+            .to_string(),
+            path: args.path.clone(),
+            sysnr: None,
+            verify_ssl: !args.no_verify,
+            ssl_server_cert: args.ssl_server_cert.clone(),
+        },
+        parameters,
+    })
 }
 
 /// The plugin parameters the CLI options stand for.
@@ -267,5 +398,128 @@ mod tests {
             err.contains("nss_db parameter sql:/home/jakub/.pki/nssdb"),
             "{err}"
         );
+    }
+
+    fn test_login(args: &[&str]) -> Result<PluginRequest> {
+        let cli =
+            Cli::try_parse_from(["sap-http-session-initializer"].iter().chain(args).copied())?;
+        let Some(Command::TestLogin(test)) = &cli.command else {
+            panic!("not test-login");
+        };
+        test_login_request(&cli, test)
+    }
+
+    #[test]
+    fn test_login_defaults() {
+        let req = test_login(&[
+            "test-login",
+            "--ashost",
+            "cool-dev-abap.example.org",
+            "--client",
+            "100",
+        ])
+        .unwrap();
+        let c = &req.connection;
+        assert_eq!(c.proto, "https");
+        assert_eq!(c.port, "443");
+        assert_eq!(c.conn_type, "adt");
+        assert_eq!(c.path, "/sap/bc/adt/discovery");
+        assert_eq!(c.sysnr, None);
+        assert!(c.verify_ssl);
+        assert_eq!(c.ssl_server_cert, None);
+        assert_eq!(req.parameters.names().count(), 0);
+
+        let http = session::HttpRequest::from_connection(c, &req.parameters).unwrap();
+        assert_eq!(
+            http.url,
+            "https://cool-dev-abap.example.org:443/sap/bc/adt/discovery?sap-client=100"
+        );
+        assert_eq!(http.method, session::Method::Get);
+        assert_eq!(http.authorization, None);
+    }
+
+    #[test]
+    fn test_login_options() {
+        let req = test_login(&[
+            "test-login",
+            "--ashost",
+            "h",
+            "--client",
+            "001",
+            "--port",
+            "44300",
+            "--cert-subject",
+            "CN=Jakub the Victorious, O=Philosophers of Linux",
+            "--ssl-server-cert",
+            "/etc/jakub/ca.pem",
+            "--no-verify",
+            "--type",
+            "rest",
+            "--path",
+            "/sap/opu/odata",
+        ])
+        .unwrap();
+        let c = &req.connection;
+        assert_eq!(
+            (c.port.as_str(), c.client.as_str(), c.conn_type.as_str()),
+            ("44300", "001", "rest")
+        );
+        assert_eq!(c.path, "/sap/opu/odata");
+        assert!(!c.verify_ssl);
+        assert_eq!(c.ssl_server_cert.as_deref(), Some("/etc/jakub/ca.pem"));
+        assert_eq!(
+            req.parameters.get(PARAM_CERT_SUBJECT),
+            Some("CN=Jakub the Victorious, O=Philosophers of Linux")
+        );
+
+        // Required options, valid values only, and no --auth.
+        assert!(test_login(&["test-login", "--ashost", "h"]).is_err());
+        assert!(test_login(&["test-login", "--client", "100"]).is_err());
+        let base = ["test-login", "--ashost", "h", "--client", "100"];
+        assert!(test_login(&[&base[..], &["--port", "fabulous"]].concat()).is_err());
+        assert!(test_login(&[&base[..], &["--type", "philosophy"]].concat()).is_err());
+        assert!(test_login(&[&base[..], &["--auth", "Basic x"]].concat()).is_err());
+    }
+
+    #[cfg(nss_backend)]
+    #[test]
+    fn test_login_merges_the_nss_options() {
+        use sap_http_session_initializer::protocol::{PARAM_NSS_DB, PARAM_NSS_PASSWORD_FILE};
+
+        // --nss-db is global: before or after the subcommand.
+        for args in [
+            &[
+                "--nss-db",
+                "sql:/home/jakub/.pki/nssdb",
+                "test-login",
+                "--ashost",
+                "h",
+                "--client",
+                "100",
+                "--nss-password-file",
+                "/home/jakub/pin",
+            ][..],
+            &[
+                "test-login",
+                "--ashost",
+                "h",
+                "--client",
+                "100",
+                "--nss-password-file",
+                "/home/jakub/pin",
+                "--nss-db",
+                "sql:/home/jakub/.pki/nssdb",
+            ][..],
+        ] {
+            let req = test_login(args).unwrap();
+            assert_eq!(
+                req.parameters.get(PARAM_NSS_DB),
+                Some("sql:/home/jakub/.pki/nssdb")
+            );
+            assert_eq!(
+                req.parameters.get(PARAM_NSS_PASSWORD_FILE),
+                Some("/home/jakub/pin")
+            );
+        }
     }
 }

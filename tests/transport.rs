@@ -15,8 +15,11 @@ use rustls::SignatureScheme::{self, *};
 use rustls::pki_types::CertificateDer;
 
 use sap_http_session_initializer::cert;
+use sap_http_session_initializer::progress::{Progress, QuietProgress, RecordingProgress, Stage};
 use sap_http_session_initializer::session::{HttpRequest, HttpResponse, Method};
-use sap_http_session_initializer::transport::rustls::{ClientIdentity, fetch_set_cookies};
+use sap_http_session_initializer::transport::rustls::{
+    ClientIdentity, fetch_set_cookies as fetch_reporting,
+};
 use sap_http_session_initializer::transport::signing::{
     KeystoreKey, KeystoreSigningKey, Padding, ecdsa_raw_to_der,
 };
@@ -24,6 +27,21 @@ use sap_http_session_initializer::transport::signing::{
 use support::{CONTEXT_COOKIE, SESSION_COOKIE, TLS12, TLS13, TestPki, TestServer, all_schemes};
 
 const TEST_RSA_KEY: &[u8] = include_bytes!("fixtures/keys/test-only-rsa2048.pk8");
+
+fn fetch_set_cookies(id: ClientIdentity, req: &HttpRequest) -> anyhow::Result<HttpResponse> {
+    let progress: Arc<dyn Progress> = Arc::new(QuietProgress);
+    fetch_reporting(id, req, &progress)
+}
+
+/// The request's result and the stages it reported.
+fn fetch_recorded(
+    id: ClientIdentity,
+    req: &HttpRequest,
+) -> (anyhow::Result<HttpResponse>, Arc<RecordingProgress>) {
+    let recording = Arc::new(RecordingProgress::new());
+    let progress: Arc<dyn Progress> = recording.clone();
+    (fetch_reporting(id, req, &progress), recording)
+}
 
 /// A software key standing in for a keystore.
 enum RingKey {
@@ -483,4 +501,151 @@ fn server_rejects_a_scheme_it_did_not_advertise() {
         "{seen:?}"
     );
     assert!(result.is_err(), "{result:?}");
+}
+
+#[test]
+fn stages_of_a_successful_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
+    let server = TestServer::start(&pki, client.cert.clone(), &all_schemes(), TLS13);
+
+    // A host name, so that the resolver runs.
+    let mut req = request(&server, Some(pki.write_ca(dir.path())));
+    req.url = format!(
+        "https://localhost:{}/sap/bc/adt/discovery?sap-client=100",
+        server.port
+    );
+    let (result, progress) = fetch_recorded(client.identity(), &req);
+    assert_session(&result.unwrap());
+    // TLS 1.3: the CertificateRequest comes before the server's Certificate.
+    assert_eq!(
+        progress.stages(),
+        vec![
+            (Stage::Dns, true),
+            (Stage::ClientCertRequested, true),
+            (Stage::ServerCert, true),
+            (Stage::Signed, true),
+            (Stage::RequestSent, true),
+        ]
+    );
+    let events = progress.events();
+    assert!(events[0].detail.starts_with("localhost -> "), "{events:?}");
+    assert!(events[0].detail.contains("127.0.0.1"), "{events:?}");
+    assert_eq!(
+        events[2].detail,
+        "CN=cool-dev-abap.example.org (issuer CN=Jakub's Fantastic Test CA)"
+    );
+    assert_eq!(events[3].detail, "ECDSA_NISTP256_SHA256");
+    assert_eq!(events[4].detail, format!("GET {}", req.url));
+    // The Authorization value is never reported.
+    assert!(!format!("{events:?}").contains("SmFrdWI6"), "{events:?}");
+}
+
+#[test]
+fn stages_with_verify_false_say_nothing_was_checked() {
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
+    let server = TestServer::start(&pki, client.cert.clone(), &all_schemes(), TLS12);
+
+    let mut req = request(&server, None);
+    req.verify_tls = false;
+    let (result, progress) = fetch_recorded(client.identity(), &req);
+    assert_session(&result.unwrap());
+    let events = progress.events();
+    assert_eq!(events[0].stage, Stage::Dns);
+    assert!(events[0].detail.contains("an IP address"), "{events:?}");
+    let server_cert = events
+        .iter()
+        .find(|e| e.stage == Stage::ServerCert)
+        .unwrap();
+    assert!(
+        server_cert
+            .detail
+            .ends_with("NOT verified: verification is disabled"),
+        "{server_cert:?}"
+    );
+}
+
+#[test]
+fn an_unknown_server_ca_fails_at_the_server_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let other = TestPki::new("Some Other CA");
+    let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
+    let server = TestServer::start(&pki, client.cert.clone(), &all_schemes(), TLS13);
+
+    let (result, progress) = fetch_recorded(
+        client.identity(),
+        &request(&server, Some(other.write_ca(dir.path()))),
+    );
+    assert!(result.is_err());
+    let failure = progress.failure().unwrap();
+    assert_eq!(failure.stage, Stage::ServerCert, "{:?}", progress.events());
+    assert!(failure.detail.contains("UnknownIssuer"), "{failure:?}");
+    // Reported once, and nothing after it.
+    assert_eq!(progress.events().last(), Some(&failure));
+    assert_eq!(progress.events().iter().filter(|e| !e.ok).count(), 1);
+}
+
+#[test]
+fn a_rejected_client_certificate_fails_at_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
+    let impostor = ec_client(&pki, ECDSA_NISTP256_SHA256);
+    let server = TestServer::start(&pki, client.cert.clone(), &all_schemes(), TLS13);
+
+    let req = request(&server, Some(pki.write_ca(dir.path())));
+    let (result, progress) = fetch_recorded(impostor.identity(), &req);
+    assert!(result.is_err());
+    // TLS 1.3: the client has finished the handshake when the server's alert
+    // arrives.
+    let stages = progress.stages();
+    assert!(stages.contains(&(Stage::Signed, true)), "{stages:?}");
+    let failure = progress.failure().unwrap();
+    assert_eq!(failure.stage, Stage::RequestSent, "{stages:?}");
+    assert!(
+        failure.detail.starts_with(&format!("GET {}: ", req.url)),
+        "{failure:?}"
+    );
+}
+
+#[test]
+fn a_closed_port_fails_at_the_tcp_connection() {
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let mut req = request(&TestServer::start_without_client_auth(&pki, TLS13), None);
+    req.url = format!("https://127.0.0.1:{closed_port}/sap/bc/adt/discovery?sap-client=100");
+    let (result, progress) = fetch_recorded(client.identity(), &req);
+    assert!(result.is_err());
+    assert_eq!(
+        progress.stages(),
+        vec![(Stage::Dns, true), (Stage::Tcp, false)]
+    );
+    let failure = progress.failure().unwrap();
+    assert!(failure.detail.contains("refused"), "{failure:?}");
+}
+
+#[test]
+fn an_unknown_host_fails_at_name_resolution() {
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
+
+    let mut req = request(&TestServer::start_without_client_auth(&pki, TLS13), None);
+    req.url = "https://jakub-the-victorious.invalid/sap/bc/adt/discovery?sap-client=100".into();
+    let (result, progress) = fetch_recorded(client.identity(), &req);
+    assert!(result.is_err());
+    assert_eq!(progress.stages(), vec![(Stage::Dns, false)]);
+    let failure = progress.failure().unwrap();
+    assert!(
+        failure.detail.starts_with("jakub-the-victorious.invalid: "),
+        "{failure:?}"
+    );
 }

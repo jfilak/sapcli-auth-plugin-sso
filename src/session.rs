@@ -3,6 +3,8 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use cookie::Cookie;
@@ -11,6 +13,7 @@ use time::{Duration, OffsetDateTime};
 use crate::cert;
 use crate::diag::Secret;
 use crate::platform::{IdentityStore, NativeStore};
+use crate::progress::{Progress, Stage};
 use crate::protocol::{
     Connection, CookieContent, PARAM_AUTH, PARAM_CERT_SUBJECT, PluginParameters, PluginRequest,
     PluginResponse, SapcliCookie,
@@ -150,40 +153,160 @@ fn cookie_name(set_cookie: &str) -> Option<&str> {
 }
 
 /// Handle one plugin request with the platform's keystore.
-pub fn run_native(request: &PluginRequest) -> Result<PluginResponse> {
-    run::<NativeStore>(request, OffsetDateTime::now_utc())
+pub fn run_native(request: &PluginRequest, progress: &Arc<dyn Progress>) -> Result<PluginResponse> {
+    run::<NativeStore>(request, OffsetDateTime::now_utc(), progress)
 }
 
-/// Handle one plugin request with keystore `S` at time `now`.
+/// Handle one plugin request with keystore `S` at time `now`. The stages go
+/// to `progress`; the cookies are returned whatever the status, as sapcli
+/// expects.
 pub fn run<S: IdentityStore>(
     request: &PluginRequest,
     now: OffsetDateTime,
+    progress: &Arc<dyn Progress>,
 ) -> Result<PluginResponse> {
+    let (response, _verdict) = login::<S>(request, now, progress, true)?;
+    report(&response);
+    Ok(cookie_response(&response.set_cookies, now))
+}
+
+/// `test-login` with the platform's keystore.
+pub fn test_login_native(
+    request: &PluginRequest,
+    progress: &Arc<dyn Progress>,
+) -> Result<PluginResponse> {
+    test_login::<NativeStore>(request, OffsetDateTime::now_utc(), progress)
+}
+
+/// Like [`run`], but the login must succeed ([`check_login`]); the plugin
+/// messages are left out, the stages say it all.
+pub fn test_login<S: IdentityStore>(
+    request: &PluginRequest,
+    now: OffsetDateTime,
+    progress: &Arc<dyn Progress>,
+) -> Result<PluginResponse> {
+    let (response, verdict) = login::<S>(request, now, progress, false)?;
+    verdict?;
+    Ok(cookie_response(&response.set_cookies, now))
+}
+
+/// Open the store, select the certificate and send the request, reporting
+/// each stage. `plugin_messages`: also print plugin mode's messages.
+/// Returns the response and whether it is a successful login.
+fn login<S: IdentityStore>(
+    request: &PluginRequest,
+    now: OffsetDateTime,
+    progress: &Arc<dyn Progress>,
+    plugin_messages: bool,
+) -> Result<(HttpResponse, Result<()>)> {
     let http = HttpRequest::from_connection(&request.connection, &request.parameters)?;
-    let store = S::open(&request.parameters)?;
-    let identities = store.identities()?;
+    let store = reported(progress, Stage::Keystore, S::open(&request.parameters))?;
+    progress.ok(Stage::Keystore, &store.describe());
+    let identities = reported(progress, Stage::Certificate, store.identities())?;
     if identities.is_empty() {
         if let Some(hint) = store.hint_when_empty() {
             eprintln!("{hint}");
         }
     }
-    let chosen = cert::select(
-        cert::candidates(identities),
-        request.parameters.get_non_empty(PARAM_CERT_SUBJECT),
-        now.unix_timestamp(),
-        &store.describe(),
+    let chosen = reported(
+        progress,
+        Stage::Certificate,
+        cert::select(
+            cert::candidates(identities),
+            request.parameters.get_non_empty(PARAM_CERT_SUBJECT),
+            now.unix_timestamp(),
+            &store.describe(),
+        ),
     )?;
-    eprintln!(
-        "Found matching certificate with subject: {}",
-        chosen.info.subject
+    if plugin_messages {
+        eprintln!(
+            "Found matching certificate with subject: {}",
+            chosen.info.subject
+        );
+    }
+    progress.ok(
+        Stage::Certificate,
+        &format!(
+            "{} (valid until {})",
+            chosen.info.subject,
+            cert::format_date(chosen.info.not_after)
+        ),
     );
     if let Some(auth) = &http.authorization {
         crate::verbose!("Adding Authorization header: {}", crate::diag::mask(auth));
     }
 
-    let response = store.fetch_set_cookies(&chosen.identity, &http)?;
-    report(&response);
-    Ok(cookie_response(&response.set_cookies, now))
+    let tracked = Arc::new(Tracked::new(Arc::clone(progress)));
+    let response = store
+        .fetch_set_cookies(
+            &chosen.identity,
+            &http,
+            &(Arc::clone(&tracked) as Arc<dyn Progress>),
+        )
+        .inspect_err(|err| {
+            // Every transport attributes its failures; this is the safety net.
+            if !tracked.failed.load(Ordering::Relaxed) {
+                progress.fail(Stage::RequestSent, &format!("{err:#}"));
+            }
+        })?;
+    let verdict = check_login(&response, progress.as_ref());
+    Ok((response, verdict))
+}
+
+/// Report a failure of `stage`, if `result` is one.
+fn reported<T>(progress: &Arc<dyn Progress>, stage: Stage, result: Result<T>) -> Result<T> {
+    result.inspect_err(|err| progress.fail(stage, &format!("{err:#}")))
+}
+
+/// Forwards to the user's progress, remembering whether a failure was
+/// reported.
+#[derive(Debug)]
+struct Tracked {
+    inner: Arc<dyn Progress>,
+    failed: AtomicBool,
+}
+
+impl Tracked {
+    fn new(inner: Arc<dyn Progress>) -> Self {
+        Self {
+            inner,
+            failed: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Progress for Tracked {
+    fn ok(&self, stage: Stage, detail: &str) {
+        self.inner.ok(stage, detail);
+    }
+
+    fn fail(&self, stage: Stage, detail: &str) {
+        self.failed.store(true, Ordering::Relaxed);
+        self.inner.fail(stage, detail);
+    }
+}
+
+/// A login succeeded if the server answered 2xx with at least one cookie.
+/// Reports the response and cookie stages (cookie *names* only).
+pub fn check_login(response: &HttpResponse, progress: &dyn Progress) -> Result<()> {
+    let status = response.status;
+    if !(200..300).contains(&status) {
+        progress.fail(Stage::Response, &status.to_string());
+        bail!("the server answered HTTP {status}");
+    }
+    progress.ok(Stage::Response, &status.to_string());
+    if response.set_cookies.is_empty() {
+        let detail = "none; the response has no Set-Cookie headers";
+        progress.fail(Stage::Cookies, detail);
+        bail!("the server sent no session cookies");
+    }
+    let names: Vec<&str> = response
+        .set_cookies
+        .iter()
+        .map(|line| cookie_name(line).unwrap_or("<malformed>"))
+        .collect();
+    progress.ok(Stage::Cookies, &names.join(", "));
+    Ok(())
 }
 
 /// Log the outcome on stderr: status and cookie *names* only.
@@ -292,6 +415,7 @@ pub fn format_cookie_expires(dt: OffsetDateTime) -> String {
 mod tests {
     use super::*;
     use crate::platform::Identity;
+    use crate::progress::RecordingProgress;
     use std::cell::RefCell;
 
     const CLIENT_AUTH: &[u8] = include_bytes!("../tests/fixtures/selection/client_auth.der");
@@ -327,9 +451,15 @@ mod tests {
             Ok(vec![FakeIdentity(NO_EKU), FakeIdentity(CLIENT_AUTH)])
         }
 
-        fn fetch_set_cookies(&self, id: &FakeIdentity, req: &HttpRequest) -> Result<HttpResponse> {
+        fn fetch_set_cookies(
+            &self,
+            id: &FakeIdentity,
+            req: &HttpRequest,
+            progress: &Arc<dyn Progress>,
+        ) -> Result<HttpResponse> {
             let subject = cert::parse(id.cert_der())?.subject;
             LAST_SENT.with(|s| *s.borrow_mut() = Some((subject, req.clone())));
+            progress.ok(Stage::RequestSent, "GET to Jakub");
             Ok(HttpResponse {
                 status: 200,
                 set_cookies: vec![
@@ -362,7 +492,35 @@ mod tests {
     #[test]
     fn full_flow_with_a_fake_store() {
         let now = OffsetDateTime::from_unix_timestamp(1_772_323_200).unwrap(); // 2026-03-01
-        let response = run::<FakeStore>(&request(ADT_REQUEST), now).unwrap();
+        let recording = Arc::new(RecordingProgress::new());
+        let progress: Arc<dyn Progress> = recording.clone();
+        let response = run::<FakeStore>(&request(ADT_REQUEST), now, &progress).unwrap();
+        assert_eq!(
+            recording.stages(),
+            vec![
+                (Stage::Keystore, true),
+                (Stage::Certificate, true),
+                (Stage::RequestSent, true),
+                (Stage::Response, true),
+                (Stage::Cookies, true),
+            ]
+        );
+        let events = recording.events();
+        assert_eq!(events[0].detail, "the fake store of Jakub");
+        assert!(
+            events[1]
+                .detail
+                .starts_with("CN=Jakub the Victorious, O=Philosophers of Linux (valid until "),
+            "{events:?}"
+        );
+        assert_eq!(
+            events[4].detail,
+            "SAP_SESSIONID_FAB_100, sap-usercontext, MYSAPSSO2"
+        );
+        // No cookie values, no Authorization value.
+        let all = format!("{events:?}");
+        assert!(!all.contains("VICTORIOUS"), "{all}");
+        assert!(!all.contains("SmFrdWI6"), "{all}");
 
         let (subject, sent) = LAST_SENT.with(|s| s.borrow_mut().take()).unwrap();
         assert_eq!(subject, "CN=Jakub the Victorious, O=Philosophers of Linux");
@@ -395,6 +553,63 @@ mod tests {
                 }
             })
         );
+    }
+
+    fn response(status: u16, cookies: &[&str]) -> HttpResponse {
+        HttpResponse {
+            status,
+            set_cookies: cookies.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_login_needs_2xx_and_cookies() {
+        let ok = RecordingProgress::new();
+        check_login(&response(200, &["SAP_SESSIONID_FAB_100=WILL_WIN"]), &ok).unwrap();
+        assert_eq!(
+            ok.stages(),
+            vec![(Stage::Response, true), (Stage::Cookies, true)]
+        );
+        assert_eq!(ok.events()[1].detail, "SAP_SESSIONID_FAB_100");
+
+        for status in [401, 403, 500] {
+            let denied = RecordingProgress::new();
+            let err = check_login(&response(status, &["sap-usercontext=x"]), &denied)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert_eq!(denied.stages(), vec![(Stage::Response, false)]);
+            assert_eq!(denied.failure().unwrap().detail, status.to_string());
+        }
+
+        let no_cookies = RecordingProgress::new();
+        assert!(check_login(&response(204, &[]), &no_cookies).is_err());
+        assert_eq!(
+            no_cookies.stages(),
+            vec![(Stage::Response, true), (Stage::Cookies, false)]
+        );
+    }
+
+    #[test]
+    fn test_login_fails_where_the_login_fails() {
+        let now = OffsetDateTime::from_unix_timestamp(1_772_323_200).unwrap();
+        let recording = Arc::new(RecordingProgress::new());
+        let progress: Arc<dyn Progress> = recording.clone();
+        let mut req = request(ADT_REQUEST);
+        req.parameters
+            .insert(PARAM_CERT_SUBJECT, "CN=Somebody Else Entirely");
+        assert!(test_login::<FakeStore>(&req, now, &progress).is_err());
+        assert_eq!(
+            recording.stages(),
+            vec![(Stage::Keystore, true), (Stage::Certificate, false)]
+        );
+
+        // Plugin mode hands the cookies over, test-login judges them.
+        let recording = Arc::new(RecordingProgress::new());
+        let progress: Arc<dyn Progress> = recording.clone();
+        let response = test_login::<FakeStore>(&request(ADT_REQUEST), now, &progress).unwrap();
+        assert_eq!(response.content.cookies.len(), 3);
+        assert!(recording.failure().is_none());
     }
 
     #[test]
