@@ -509,7 +509,10 @@ mod tests {
 
         // Required options, valid values only, and no --auth.
         // clap enforces them (exit code 2), not test_login_request.
-        for args in [&["test-login", "--ashost", "h"], &["test-login", "--client", "100"]] {
+        for args in [
+            &["test-login", "--ashost", "h"],
+            &["test-login", "--client", "100"],
+        ] {
             let err = test_login(args).unwrap_err();
             assert!(err.downcast_ref::<clap::Error>().is_some(), "{err}");
             assert!(err.to_string().contains("required arguments"), "{err}");

@@ -19,9 +19,11 @@
 //! Everything that must behave the same on every OS lives in shared code: the
 //! sapcli protocol ([`protocol`]), subject formatting and certificate selection
 //! ([`cert`]), the request/cookie mapping ([`session`]) and the login stage
-//! reporting ([`progress`]).
+//! reporting ([`progress`]), and the sapcli configuration `generate-config`
+//! writes ([`config_gen`]).
 
 pub mod cert;
+pub mod config_gen;
 pub mod diag;
 pub mod platform;
 pub mod progress;
