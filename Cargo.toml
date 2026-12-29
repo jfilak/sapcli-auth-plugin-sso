@@ -45,6 +45,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-platform-verifier = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 tokio = { version = "1", features = ["rt"] }
+# The proxy matcher reqwest uses, to report the proxy it will really take
+# (HTTPS_PROXY, ALL_PROXY, NO_PROXY; macOS also the system settings). Both are
+# in the tree through reqwest already.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy"] }
+http = "1"
 ring = "0.17"   # hashing for the NSS signer
 log = "0.4"     # rustls/reqwest diagnostics with --verbose
 

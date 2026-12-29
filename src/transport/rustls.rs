@@ -46,6 +46,8 @@ use rustls::{
 };
 use x509_parser::prelude::FromDer;
 
+use hyper_util::client::proxy::matcher::Matcher;
+
 use crate::progress::{Progress, Stage};
 use crate::session::{HttpRequest, HttpResponse, Method};
 use crate::transport::signing::ReportingSigningKey;
@@ -84,7 +86,7 @@ pub fn fetch_set_cookies(
     let config = client_config(resolver, &tracker, req)
         .inspect_err(|err| tracker.fail(Stage::ServerCert, &format!("{err:#}")))?;
 
-    let proxy = report_proxy(tracker.as_ref());
+    let proxy = report_proxy(tracker.as_ref(), &Matcher::from_system(), &req.url);
     if !proxy {
         report_ip_literal(tracker.as_ref(), &req.url);
     }
@@ -155,21 +157,20 @@ pub fn fetch_set_cookies(
     result.with_context(|| format!("{} {} failed", req.method.as_str(), req.url))
 }
 
-/// Report the proxy from `HTTPS_PROXY` / `https_proxy`, if one is set, without
-/// its user name and password. Returns whether one is set.
-fn report_proxy(progress: &dyn Progress) -> bool {
-    let Some((var, value)) = ["HTTPS_PROXY", "https_proxy"].into_iter().find_map(|var| {
-        Some((
-            var,
-            std::env::var(var).ok().filter(|v| !v.trim().is_empty())?,
-        ))
-    }) else {
+/// Report the proxy `proxies` choose for `url`, without its user name and
+/// password. Returns whether the request goes through one.
+///
+/// `proxies` is [`Matcher::from_system`] in production: the matcher reqwest
+/// itself builds, so `ALL_PROXY` and the `NO_PROXY` bypass rules (and on
+/// macOS the system settings) count exactly as they do for the request.
+fn report_proxy(progress: &dyn Progress, proxies: &Matcher, url: &str) -> bool {
+    let Ok(uri) = url.parse::<http::Uri>() else {
         return false;
     };
-    progress.ok(
-        Stage::Proxy,
-        &format!("{} (from {var})", redact_proxy(value.trim())),
-    );
+    let Some(proxy) = proxies.intercept(&uri) else {
+        return false;
+    };
+    progress.ok(Stage::Proxy, &redact_proxy(&proxy.uri().to_string()));
     true
 }
 
@@ -701,6 +702,62 @@ mod tests {
         assert_eq!(failed_stage(&rejected, true, true), Stage::RequestSent);
         let closed = Wrapped(io::Error::from(io::ErrorKind::UnexpectedEof));
         assert_eq!(failed_stage(&closed, true, true), Stage::RequestSent);
+    }
+
+    #[test]
+    fn the_proxy_reported_is_the_one_the_request_takes() {
+        use crate::progress::RecordingProgress;
+        const URL: &str = "https://cool-dev-abap.example.org:50001/sap/bc/adt/discovery";
+
+        let report = |proxies: Matcher| {
+            let progress = RecordingProgress::new();
+            let proxy = report_proxy(&progress, &proxies, URL);
+            (proxy, progress.events())
+        };
+
+        let (proxy, events) = report(
+            Matcher::builder()
+                .https("http://jakub:VICTORIOUS@proxy.example.org:3128")
+                .build(),
+        );
+        assert!(proxy);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, Stage::Proxy);
+        assert_eq!(events[0].detail, "http://proxy.example.org:3128");
+
+        // ALL_PROXY counts too.
+        let (proxy, _) = report(Matcher::builder().all("proxy.example.org:3128").build());
+        assert!(proxy);
+
+        // NO_PROXY bypasses it: a direct connection, nothing reported.
+        for no_proxy in [
+            "example.org",
+            ".example.org",
+            "cool-dev-abap.example.org",
+            "*",
+        ] {
+            let (proxy, events) = report(
+                Matcher::builder()
+                    .https("proxy.example.org:3128")
+                    .no(no_proxy)
+                    .build(),
+            );
+            assert!(!proxy, "{no_proxy}");
+            assert!(events.is_empty(), "{no_proxy}");
+        }
+        let (proxy, _) = report(
+            Matcher::builder()
+                .https("proxy.example.org:3128")
+                .no("other.example.com")
+                .build(),
+        );
+        assert!(proxy);
+
+        // An HTTP_PROXY alone is not used for HTTPS.
+        let (proxy, _) = report(Matcher::builder().http("proxy.example.org:3128").build());
+        assert!(!proxy);
+        let (proxy, _) = report(Matcher::builder().build());
+        assert!(!proxy);
     }
 
     #[test]

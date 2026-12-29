@@ -237,9 +237,12 @@ Login failed.
 and the command exits with a non-zero status. On Windows, WinHTTP reports the
 name resolution, the TCP connection (`TCP connection established: <IP>`) and
 the request; a server certificate is only reported when it is not trusted. On
-macOS and Linux the proxy from `HTTPS_PROXY` is shown, if set. `test-login`
-implies `--verbose`, so the other lines are details (acceptable CAs, the TLS
-handshake). All of it goes to stderr; cookie values are never printed.
+macOS and Linux the proxy the request goes through is shown, if any
+(`HTTPS_PROXY` or `ALL_PROXY` unless `NO_PROXY` exempts the host; on macOS
+also the system settings). `test-login` implies `--verbose`, so the other
+lines are details (acceptable CAs, the TLS handshake). All of it goes to
+stderr and never contains cookie values; only `--json` prints them, to
+stdout.
 
 Options (only `--ashost` and `--client` are required):
 

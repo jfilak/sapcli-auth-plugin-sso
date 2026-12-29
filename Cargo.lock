@@ -1215,6 +1215,8 @@ dependencies = [
  "clap",
  "cookie",
  "core-foundation 0.10.1",
+ "http",
+ "hyper-util",
  "log",
  "pkg-config",
  "rcgen",
