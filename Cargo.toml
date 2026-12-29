@@ -61,6 +61,11 @@ core-foundation = "0.10"
 vergen-gitcl = "1"
 pkg-config = "0.3"   # unconditional; build.rs decides by the *target* OS
 
+[dev-dependencies]
+tempfile = "3"
+# Parses the generate-config output back in tests (YAML 1.2; every string is
+# single-quoted, so the YAML 1.1 differences of sapcli's PyYAML do not matter).
+yaml-rust2 = { version = "0.13", default-features = false }
+
 [target.'cfg(not(windows))'.dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-tempfile = "3"

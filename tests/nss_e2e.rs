@@ -517,3 +517,72 @@ fn test_login_stops_at_the_failed_stage() {
     let output = test_login(&db, server.port, &ca, "CN=Nobody at all", &[]);
     failed(&output, "[FAIL] Certificate found: ");
 }
+
+/// `generate-config` never asks for the PIN. Listing the certificates of a
+/// password-protected database does not need it, so the check works without
+/// --nss-password-file; a token that does need it is only a warning (see
+/// `nss::set_check_only`).
+#[test]
+#[ignore = "needs certutil (nss-tools / libnss3-tools); run: cargo test -- --include-ignored"]
+fn generate_config_checks_without_asking() {
+    let db = NssDb::new(certutil(), Some("Jakub-is-VICTORIOUS"));
+    let work = tempfile::tempdir().unwrap();
+    let generate = |extra: &[&str]| {
+        Command::new(BINARY)
+            .args([
+                "generate-config",
+                "--with-user",
+                "u",
+                "--force",
+                "--verbose",
+            ])
+            .args(["--nss-db", &db.spec(), "--cert-subject", JAKUB_RSA])
+            .args(extra)
+            .current_dir(work.path())
+            .env("HOME", work.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let found = format!("Certificate found: {JAKUB_RSA} (valid until ");
+
+    let output = generate(&[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(&found), "{stderr}");
+    assert!(!stderr.contains("error:"), "{stderr}");
+    let yaml = std::fs::read_to_string(work.path().join("sapcli-u.yml")).unwrap();
+    assert_eq!(output.stdout, yaml.as_bytes());
+    assert!(
+        yaml.contains(&format!("        nss_db: '{}'\n", db.spec())),
+        "{yaml}"
+    );
+    assert!(!yaml.contains("nss_password_file"), "{yaml}");
+
+    let password_file = db.password_file.as_ref().unwrap().to_str().unwrap();
+    let output = generate(&["--nss-password-file", password_file]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains(&found), "{stderr}");
+    let yaml = std::fs::read_to_string(work.path().join("sapcli-u.yml")).unwrap();
+    assert!(
+        yaml.contains(&format!("        nss_password_file: '{password_file}'\n")),
+        "{yaml}"
+    );
+
+    // A database that does not exist: a warning, and the file is written.
+    let output = Command::new(BINARY)
+        .args(["generate-config", "--with-user", "v"])
+        .args(["--nss-db", "sql:/nonexistent/jakub/nssdb"])
+        .current_dir(work.path())
+        .env("HOME", work.path())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Warning: cannot check the certificate: The NSS database directory"),
+        "{stderr}"
+    );
+    assert!(work.path().join("sapcli-v.yml").is_file());
+}
