@@ -67,12 +67,33 @@ pub struct ClientIdentity {
     pub key: Arc<dyn SigningKey>,
 }
 
+/// Which proxy settings a request follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxySettings {
+    /// The environment (`HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`) and on macOS
+    /// the system settings, as reqwest reads them. What the plugin uses.
+    System,
+    /// None: connect directly, whatever the environment says. For tests,
+    /// which must not depend on the proxy of the machine they run on.
+    Direct,
+}
+
 /// Send `req` authenticated as `id` and collect the `Set-Cookie` headers.
 /// The stages are reported to `progress`; on an error, the one that failed.
 pub fn fetch_set_cookies(
     id: ClientIdentity,
     req: &HttpRequest,
     progress: &Arc<dyn Progress>,
+) -> Result<HttpResponse> {
+    fetch_set_cookies_with(id, req, progress, ProxySettings::System)
+}
+
+/// [`fetch_set_cookies`] with the proxy settings to follow.
+pub fn fetch_set_cookies_with(
+    id: ClientIdentity,
+    req: &HttpRequest,
+    progress: &Arc<dyn Progress>,
+    proxies: ProxySettings,
 ) -> Result<HttpResponse> {
     let tracker = Arc::new(Tracker::new(Arc::clone(progress)));
     let id = ClientIdentity {
@@ -86,12 +107,19 @@ pub fn fetch_set_cookies(
     let config = client_config(resolver, &tracker, req)
         .inspect_err(|err| tracker.fail(Stage::ServerCert, &format!("{err:#}")))?;
 
-    let proxy = report_proxy(tracker.as_ref(), &Matcher::from_system(), &req.url);
+    let proxy = match proxies {
+        ProxySettings::System => report_proxy(tracker.as_ref(), &Matcher::from_system(), &req.url),
+        ProxySettings::Direct => false,
+    };
     if !proxy {
         report_ip_literal(tracker.as_ref(), &req.url);
     }
 
-    let client = reqwest::Client::builder()
+    let mut client = reqwest::Client::builder();
+    if proxies == ProxySettings::Direct {
+        client = client.no_proxy();
+    }
+    let client = client
         .tls_backend_preconfigured(config)
         .user_agent(concat!(
             "sap-http-session-initializer/",
@@ -407,11 +435,17 @@ impl Tracker {
         }
         let tls_started = self.server_cert_seen.load(Ordering::Relaxed)
             || self.client_cert_requested.load(Ordering::Relaxed);
-        let stage = failed_stage(
-            err,
-            tls_started,
-            self.server_verified.load(Ordering::Relaxed),
-        );
+        // A request reqwest could not even build (a malformed URL) never
+        // reached the network.
+        let stage = if err.is_builder() {
+            Stage::Setup
+        } else {
+            failed_stage(
+                err,
+                tls_started,
+                self.server_verified.load(Ordering::Relaxed),
+            )
+        };
         let cause = root_cause(err);
         let detail = if stage == Stage::RequestSent {
             format!("{} {}: {cause}", req.method.as_str(), req.url)

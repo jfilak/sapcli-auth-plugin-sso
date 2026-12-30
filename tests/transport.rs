@@ -18,7 +18,7 @@ use sap_http_session_initializer::cert;
 use sap_http_session_initializer::progress::{Progress, QuietProgress, RecordingProgress, Stage};
 use sap_http_session_initializer::session::{HttpRequest, HttpResponse, Method};
 use sap_http_session_initializer::transport::rustls::{
-    ClientIdentity, fetch_set_cookies as fetch_reporting,
+    ClientIdentity, ProxySettings, fetch_set_cookies_with,
 };
 use sap_http_session_initializer::transport::signing::{
     KeystoreKey, KeystoreSigningKey, Padding, ecdsa_raw_to_der,
@@ -27,6 +27,16 @@ use sap_http_session_initializer::transport::signing::{
 use support::{CONTEXT_COOKIE, SESSION_COOKIE, TLS12, TLS13, TestPki, TestServer, all_schemes};
 
 const TEST_RSA_KEY: &[u8] = include_bytes!("fixtures/keys/test-only-rsa2048.pk8");
+
+/// Every request goes straight to the test server (or the address under
+/// test), whatever proxy the machine running the tests has configured.
+fn fetch_reporting(
+    id: ClientIdentity,
+    req: &HttpRequest,
+    progress: &Arc<dyn Progress>,
+) -> anyhow::Result<HttpResponse> {
+    fetch_set_cookies_with(id, req, progress, ProxySettings::Direct)
+}
 
 fn fetch_set_cookies(id: ClientIdentity, req: &HttpRequest) -> anyhow::Result<HttpResponse> {
     let progress: Arc<dyn Progress> = Arc::new(QuietProgress);
@@ -627,6 +637,18 @@ fn a_closed_port_fails_at_the_tcp_connection() {
     );
     let failure = progress.failure().unwrap();
     assert!(failure.detail.contains("refused"), "{failure:?}");
+}
+
+#[test]
+fn a_malformed_url_fails_before_anything_is_sent() {
+    let pki = TestPki::new("Jakub's Fantastic Test CA");
+    let client = ec_client(&pki, ECDSA_NISTP256_SHA256);
+
+    let mut req = request(&TestServer::start_without_client_auth(&pki, TLS13), None);
+    req.url = "https://jakub the victorious/sap/bc/adt/discovery".into();
+    let (result, progress) = fetch_recorded(client.identity(), &req);
+    assert!(result.is_err());
+    assert_eq!(progress.stages(), vec![(Stage::Setup, false)]);
 }
 
 #[test]
