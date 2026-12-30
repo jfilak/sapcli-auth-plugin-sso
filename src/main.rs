@@ -693,15 +693,29 @@ fn write_new_file(path: &Path, content: &str, force: bool) -> Result<()> {
         };
     }
 
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let temporary = create_temporary(path, content).map_err(cannot_write)?;
     // On Windows, rename replaces an existing file too (MOVEFILE_REPLACE_EXISTING).
-    create_and_write(&temporary, content)
-        .and_then(|()| std::fs::rename(&temporary, path))
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&temporary);
-            cannot_write(err)
-        })
+    std::fs::rename(&temporary, path).map_err(|err| {
+        // Ours: create_temporary made it.
+        let _ = std::fs::remove_file(&temporary);
+        cannot_write(err)
+    })
+}
+
+/// A new temporary file next to `path` with `content`. A name that is taken
+/// (a leftover, or another run) is never touched; the next one is tried.
+fn create_temporary(path: &Path, content: &str) -> std::io::Result<PathBuf> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut attempt = 0;
+    loop {
+        let temporary =
+            path.with_file_name(format!(".{name}.{}.{attempt}.tmp", std::process::id()));
+        match create_and_write(&temporary, content) {
+            Ok(()) => return Ok(temporary),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// Create the new file `path` (never an existing one) with `content`, synced
@@ -825,12 +839,22 @@ fn certificate_messages<I: Identity>(
             chosen.info.subject,
             cert::format_date(chosen.info.not_after)
         )),
-        Ok(chosen) => CheckMessage::Hint(format!(
-            "the configuration does not name a certificate; it works while the keystore holds \
-             exactly one usable certificate. To keep working after another one is added, add \
-             --cert-subject {}.",
-            config_gen::shell_arg(&chosen.info.subject).0
-        )),
+        Ok(chosen) => {
+            let subject = &chosen.info.subject;
+            // Never a broken (or harmful) command line: subjects often contain `"`.
+            let add = match config_gen::shell_arg(subject) {
+                (quoted, false) => format!("add --cert-subject {quoted}"),
+                (_, true) => format!(
+                    "add --cert-subject with the subject {subject}, quoted by hand: it contains \
+                     characters your shell may interpret even inside double quotes"
+                ),
+            };
+            CheckMessage::Hint(format!(
+                "the configuration does not name a certificate; it works while the keystore \
+                 holds exactly one usable certificate. To keep working after another one is \
+                 added, {add}."
+            ))
+        }
         Err(err) => CheckMessage::Warning(format!("{err:#}")),
     }
 }
@@ -1549,6 +1573,17 @@ mod tests {
             .collect();
         assert_eq!(names, ["out.yml"]);
 
+        // A temporary file this run did not create is left alone.
+        let leftover = dir.join(format!(".out.yml.{}.0.tmp", std::process::id()));
+        std::fs::write(&leftover, "someone else's").unwrap();
+        write_new_file(&file, "third\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "third\n");
+        assert_eq!(
+            std::fs::read_to_string(&leftover).unwrap(),
+            "someone else's"
+        );
+        std::fs::remove_file(&leftover).unwrap();
+
         // A failed --force write leaves what was there, and no temporary file.
         let occupied = dir.join("occupied");
         std::fs::create_dir(&occupied).unwrap();
@@ -1749,6 +1784,20 @@ mod tests {
         assert_eq!(
             text,
             "No certificate with a private key found in the store of champions."
+        );
+
+        // A subject with quotes is not put into a command line.
+        const QUOTED: &[u8] = include_bytes!("../tests/fixtures/subjects/special_chars.der");
+        let CheckMessage::Hint(text) = check(vec![QUOTED], None) else {
+            panic!("not a hint");
+        };
+        assert!(
+            text.ends_with(
+                "add --cert-subject with the subject CN=\"Calisthenics + Code\", OU=\"Philosophy \
+                 \"\"Deep\"\" Thoughts\", O=\"Jakub, the Victorious\", quoted by hand: it \
+                 contains characters your shell may interpret even inside double quotes."
+            ),
+            "{text}"
         );
 
         let failed: Result<Vec<FakeIdentity>> = Err(anyhow!("the keychain is locked"));

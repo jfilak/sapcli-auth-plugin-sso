@@ -369,15 +369,90 @@ pub fn shell_arg(value: &str) -> (String, bool) {
     (quoted, !hand_quoted(value).is_empty())
 }
 
+/// What in the output file path `file` double quotes do not protect: on a
+/// POSIX path (`/…`) as for any argument ([`hand_quoted`]). The backslashes
+/// of a Windows path, `\\server` included, are literal in cmd.exe and
+/// PowerShell, the shells such paths are typed in.
+fn hand_quoted_path(file: &str) -> Vec<char> {
+    if file.starts_with('/') {
+        hand_quoted(file)
+    } else {
+        file.chars().filter(|c| HAND_QUOTED.contains(c)).collect()
+    }
+}
+
+/// `chars` in [`NOTE_ORDER`], without repetitions: `"`, `%` and `$`.
+fn char_list(chars: &[char]) -> String {
+    let mut names: Vec<String> = NOTE_ORDER
+        .iter()
+        .filter(|c| chars.contains(c))
+        .map(char::to_string)
+        .collect();
+    let last = names.pop().unwrap_or_default();
+    if names.is_empty() {
+        last
+    } else {
+        format!("{} and {last}", names.join(", "))
+    }
+}
+
+/// The arguments of the printed commands. A value double quotes do not
+/// protect is never printed inside a command, where pasting it could run
+/// part of it: the command shows `placeholder`, and a note gives the value.
+#[derive(Default)]
+struct Arguments {
+    replaced: Vec<(&'static str, String, Vec<char>)>,
+}
+
+impl Arguments {
+    /// `placeholder` if `value` has `unsafe_chars`, remembered for the note.
+    fn replace(
+        &mut self,
+        value: &str,
+        placeholder: &'static str,
+        unsafe_chars: Vec<char>,
+    ) -> Option<String> {
+        if unsafe_chars.is_empty() {
+            return None;
+        }
+        if !self.replaced.iter().any(|(p, ..)| *p == placeholder) {
+            self.replaced
+                .push((placeholder, value.to_string(), unsafe_chars));
+        }
+        Some(placeholder.to_string())
+    }
+
+    /// An entry name, quoted when needed.
+    fn name(&mut self, value: &str, placeholder: &'static str) -> String {
+        self.replace(value, placeholder, hand_quoted(value))
+            .unwrap_or_else(|| shell_arg(value).0)
+    }
+
+    /// The output file, always double-quoted.
+    fn path(&mut self, file: &str) -> String {
+        self.replace(file, "<FILE>", hand_quoted_path(file))
+            .unwrap_or_else(|| format!("\"{file}\""))
+    }
+
+    fn notes(&self) -> String {
+        self.replaced
+            .iter()
+            .map(|(placeholder, value, chars)| {
+                format!(
+                    "\nNote: {placeholder} above stands for {value}, which contains {}: your \
+                     shell may interpret that even inside double quotes, so type the value in \
+                     its place, quoted by hand.\n",
+                    char_list(chars)
+                )
+            })
+            .collect()
+    }
+}
+
 /// The instructions printed to stderr after writing `file` (absolute).
 pub fn instructions(file: &str, config: &SapcliConfig) -> String {
-    let mut found: Vec<char> = Vec::new();
-    let mut arg = |value: &str| {
-        found.extend(hand_quoted(value));
-        shell_arg(value).0
-    };
-
-    let source = format!("\"{file}\"");
+    let mut args = Arguments::default();
+    let source = args.path(file);
     let mut out = format!(
         "Wrote {file} (shown above).\n\
          \n\
@@ -402,42 +477,22 @@ pub fn instructions(file: &str, config: &SapcliConfig) -> String {
             }
             out.push_str(&format!(
                 "Then switch to the new context:\n\n    sapcli config use-context {}\n",
-                arg(&ctx.name)
+                args.name(&ctx.name, "<CONTEXT>")
             ));
         }
         None => {
             let connection = match &config.connection {
-                Some(conn) => arg(&conn.name),
+                Some(conn) => args.name(&conn.name, "<CONNECTION>"),
                 None => "<CONNECTION>".to_string(),
             };
             out.push_str(&format!(
                 "Then use the user in a context, e.g.:\n\n    sapcli config set-context \
                  <CONTEXT> --connection {connection} --user {}\n",
-                arg(&config.user.name)
+                args.name(&config.user.name, "<USER>")
             ));
         }
     }
-    // Not hand_quoted: the backslashes of a Windows path, `\\server` included,
-    // are literal in cmd.exe and PowerShell, the shells such paths are for.
-    found.extend(file.chars().filter(|c| HAND_QUOTED.contains(c)));
-
-    let mut chars: Vec<String> = NOTE_ORDER
-        .iter()
-        .filter(|c| found.contains(c))
-        .map(char::to_string)
-        .collect();
-    if !chars.is_empty() {
-        let last = chars.pop().expect("not empty");
-        let list = if chars.is_empty() {
-            last
-        } else {
-            format!("{} and {last}", chars.join(", "))
-        };
-        out.push_str(&format!(
-            "\nNote: an argument above contains {list}; your shell may expand it even inside \
-             double quotes, so quote it by hand.\n"
-        ));
-    }
+    out.push_str(&args.notes());
     out
 }
 
@@ -878,33 +933,64 @@ Then switch to the new context:
         assert!(text.contains("--user \"my user\"\n"), "{text}");
         assert!(!text.contains("Note:"), "{text}");
 
+        // Never inside a command: pasting it would run the part after the quote.
         let mut cfg = config(None, Some(context(false)));
-        cfg.context.as_mut().unwrap().name = "say\"hi\"".to_string();
+        let evil = r#"x" & calc & ""#;
+        cfg.context.as_mut().unwrap().name = evil.to_string();
         let text = instructions("/home/100%/$x.yml", &cfg);
-        assert!(text.contains("--source \"/home/100%/$x.yml\"\n"), "{text}");
+        assert!(
+            text.contains("    sapcli config merge --source <FILE>\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    sapcli config merge --overwrite --source <FILE>\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    sapcli config use-context <CONTEXT>\n"),
+            "{text}"
+        );
         assert!(text.ends_with(
-            "\nNote: an argument above contains \", % and $; your shell may expand it even \
-             inside double quotes, so quote it by hand.\n"
+            "\nNote: <FILE> above stands for /home/100%/$x.yml, which contains % and $: your \
+             shell may interpret that even inside double quotes, so type the value in its \
+             place, quoted by hand.\n\
+             \nNote: <CONTEXT> above stands for x\" & calc & \", which contains \": your \
+             shell may interpret that even inside double quotes, so type the value in its \
+             place, quoted by hand.\n"
         ));
+        let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("    ")).collect();
+        assert!(commands.iter().all(|l| !l.contains("calc")), "{commands:?}");
 
-        let mut cfg = config(None, None);
+        let mut cfg = config(Some(connection()), None);
         cfg.user.name = r"corp\\jakub".to_string();
+        cfg.connection.as_mut().unwrap().name = "100%".to_string();
         let text = instructions(FILE, &cfg);
-        assert!(text.contains(r#"--user "corp\\jakub""#), "{text}");
-        assert!(text.ends_with(
-            "\nNote: an argument above contains \\; your shell may expand it even inside \
-             double quotes, so quote it by hand.\n"
-        ));
+        assert!(
+            text.contains("set-context <CONTEXT> --connection <CONNECTION> --user <USER>\n"),
+            "{text}"
+        );
+        assert!(text.contains("\nNote: <CONNECTION> above stands for 100%, which contains %:"));
+        assert!(text.contains(r"Note: <USER> above stands for corp\\jakub, which contains \:"));
+
         // A single backslash is safe inside the double quotes; so is a UNC path.
+        let mut cfg = config(None, None);
         cfg.user.name = r"corp\jakub".to_string();
         let text = instructions(r"\\server\share\sapcli-u.yml", &cfg);
         assert!(text.contains(r#"--user "corp\jakub""#), "{text}");
+        assert!(
+            text.contains(r#"--source "\\server\share\sapcli-u.yml""#),
+            "{text}"
+        );
         assert!(!text.contains("Note:"), "{text}");
 
-        let text = instructions("/home/100%.yml", &config(None, None));
-        assert!(text.ends_with(
-            "\nNote: an argument above contains %; your shell may expand it even inside double \
-             quotes, so quote it by hand.\n"
-        ));
+        // A POSIX path: a double backslash collapses inside double quotes.
+        let text = instructions(r"/home/a\\b/sapcli-u.yml", &config(None, None));
+        assert!(text.contains("--source <FILE>\n"), "{text}");
+        assert!(text.contains(r"stands for /home/a\\b/sapcli-u.yml, which contains \:"));
+        let text = instructions(r"/home/a\b/sapcli-u.yml", &config(None, None));
+        assert!(
+            text.contains(r#"--source "/home/a\b/sapcli-u.yml""#),
+            "{text}"
+        );
     }
 }

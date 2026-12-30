@@ -341,12 +341,15 @@ Variants:
   with `<CONNECTION>` replaced by the `--with-connection` name when given.
 - With `--use-connection`, an extra line:
   `The context corporate-sso uses the connection corporate-server, which must already exist in your sapcli configuration (sapcli config get-connections).`
-- Arguments in printed commands are double-quoted when they contain a space
-  or a character special to cmd.exe or PowerShell; the file path is always
-  double-quoted. An argument (name or file path) containing `"`, `%`, `$` or
-  `` ` ``, which shells expand even inside double quotes, adds a note naming
-  those characters and asking to quote it by hand (rare; not worth per-shell
-  escaping).
+- Arguments in printed commands are double-quoted when they contain a space,
+  a backslash, or a character special to cmd.exe or PowerShell; the file
+  path is always double-quoted. A value double quotes do not protect (it
+  contains `"`, `%`, `$` or `` ` ``; a name also a double or trailing
+  backslash, a POSIX file path likewise) is never printed inside a command,
+  where pasting it could run part of it: the command shows a placeholder
+  (`<FILE>`, `<USER>`, `<CONNECTION>`, `<CONTEXT>`), and a note gives the
+  value, names the characters and asks to type it in, quoted by hand. The
+  `--cert-subject` hint of the certificate check does the same.
 - Never uses `~`, `%VAR%` or `$env:VAR` in printed commands.
 
 ## 8. Certificate check (local, no network)
