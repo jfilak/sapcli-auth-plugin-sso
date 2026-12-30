@@ -111,9 +111,11 @@ sapcli configuration (`--type`, `--path`, `--json`, and the connection
 options without `--with-connection`) are ignored; `--verbose` lists them.
 Relative paths (`--ssl-server-cert`, `--nss-db`, `--nss-password-file`) are
 written as absolute paths. Before writing, `generate-config` checks, without
-any prompt, which certificate the plugin would select, and warns if it would
-find none or several; it also warns when the binary runs from a folder that
-is often cleaned up, such as Downloads or a temporary folder.
+any prompt, which certificate the plugin would select. It warns if no usable
+certificate matches `--cert-subject` (of several matching ones the plugin uses
+the newest), or, without `--cert-subject`, if the keystore holds none or
+several usable ones. It also warns when the binary runs from a folder that is
+often cleaned up, such as Downloads or a temporary folder.
 
 ## Usage
 
@@ -157,7 +159,8 @@ current-context: corporate-sso
 Parameters a platform does not know are ignored, so one configuration file
 can be shared across machines; `cert_subject` is the same on every OS.
 
-sapcli's connection option `verify` is honoured on every platform.
+sapcli's connection option `ssl_verify` (in the plugin request: `verify`) is
+honoured on every platform.
 `ssl_server_cert` applies only on macOS and Linux: there it names the CA
 certificate(s), PEM or DER, that the server certificate is verified with
 instead of the system trust store, exactly as sapcli uses it. Windows ignores
@@ -253,7 +256,7 @@ Options (only `--ashost` and `--client` are required):
 | `--port <PORT>` | `443` | HTTPS port |
 | `--cert-subject <SUBJECT>` | | As the `cert_subject` parameter |
 | `--ssl-server-cert <FILE>` | | As sapcli's `ssl_server_cert` (macOS, Linux) |
-| `--no-verify` | | As sapcli's `verify: false`; for diagnosis only |
+| `--no-verify` | | As sapcli's `ssl_verify: false`; for diagnosis only |
 | `--type adt\|rest` | `adt` | `adt` sends GET, `rest` sends HEAD |
 | `--path <PATH>` | `/sap/bc/adt/discovery` | Path of the request |
 | `--nss-db <DIR>`, `--nss-password-file <FILE>` | | As the `nss_db` and `nss_password_file` parameters (Linux) |
@@ -368,7 +371,7 @@ stage a login fails in; the entries below name it.
 - **`invalid peer certificate: UnknownIssuer`** (macOS, Linux; `[FAIL] Server
   certificate trusted`): the server's CA is not trusted. Install the corporate
   root CA into the system trust store or point `ssl_server_cert`
-  (`--ssl-server-cert`) at it; use `verify: false` (`--no-verify`) only for
+  (`--ssl-server-cert`) at it; use `ssl_verify: false` (`--no-verify`) only for
   temporary diagnosis because it disables server certificate checks. Note that
   macOS and Linux require the host name in the server certificate's
   subjectAltName; Windows also accepts it in the CN. On Windows the same stage
