@@ -693,7 +693,10 @@ fn write_new_file(path: &Path, content: &str, force: bool) -> Result<()> {
         };
     }
 
-    let temporary = create_temporary(path, content).map_err(cannot_write)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let temporary = create_temporary(path, content, stamp).map_err(cannot_write)?;
     // On Windows, rename replaces an existing file too (MOVEFILE_REPLACE_EXISTING).
     std::fs::rename(&temporary, path).map_err(|err| {
         // Ours: create_temporary made it.
@@ -702,20 +705,23 @@ fn write_new_file(path: &Path, content: &str, force: bool) -> Result<()> {
     })
 }
 
-/// A new temporary file next to `path` with `content`. A name that is taken
-/// (a leftover, or another run) is never touched; the next one is tried.
-fn create_temporary(path: &Path, content: &str) -> std::io::Result<PathBuf> {
+/// A new temporary file next to `path` with `content`, named after the
+/// process and `stamp` (the time of this run), so that leftovers of earlier
+/// runs practically never collide. A name that is taken anyway is never
+/// touched; the next one is tried, without a limit: every attempt is a new
+/// name, and any other error ends the search.
+fn create_temporary(path: &Path, content: &str, stamp: u128) -> std::io::Result<PathBuf> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let mut attempt = 0;
-    loop {
-        let temporary =
-            path.with_file_name(format!(".{name}.{}.{attempt}.tmp", std::process::id()));
+    let pid = std::process::id();
+    for attempt in 0u64.. {
+        let temporary = path.with_file_name(format!(".{name}.{pid}.{stamp}.{attempt}.tmp"));
         match create_and_write(&temporary, content) {
             Ok(()) => return Ok(temporary),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
         }
     }
+    unreachable!("u64 attempts exhausted")
 }
 
 /// Create the new file `path` (never an existing one) with `content`, synced
@@ -1573,16 +1579,24 @@ mod tests {
             .collect();
         assert_eq!(names, ["out.yml"]);
 
-        // A temporary file this run did not create is left alone.
-        let leftover = dir.join(format!(".out.yml.{}.0.tmp", std::process::id()));
-        std::fs::write(&leftover, "someone else's").unwrap();
+        // Temporary files this run did not create are left alone, however
+        // many names they take.
+        let pid = std::process::id();
+        let leftovers: Vec<PathBuf> = (0..150)
+            .map(|attempt| dir.join(format!(".out.yml.{pid}.42.{attempt}.tmp")))
+            .collect();
+        for leftover in &leftovers {
+            std::fs::write(leftover, "someone else's").unwrap();
+        }
+        let temporary = create_temporary(&file, "third\n", 42).unwrap();
+        assert_eq!(temporary, dir.join(format!(".out.yml.{pid}.42.150.tmp")));
+        std::fs::remove_file(&temporary).unwrap();
+        for leftover in &leftovers {
+            assert_eq!(std::fs::read_to_string(leftover).unwrap(), "someone else's");
+            std::fs::remove_file(leftover).unwrap();
+        }
         write_new_file(&file, "third\n", true).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "third\n");
-        assert_eq!(
-            std::fs::read_to_string(&leftover).unwrap(),
-            "someone else's"
-        );
-        std::fs::remove_file(&leftover).unwrap();
 
         // A failed --force write leaves what was there, and no temporary file.
         let occupied = dir.join("occupied");
