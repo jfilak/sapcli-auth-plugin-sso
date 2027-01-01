@@ -74,5 +74,3 @@ yaml-rust2 = { version = "0.13", default-features = false }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
-# A port that refuses connections and stays reserved (bound, not listening).
-socket2 = "0.6"

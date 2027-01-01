@@ -621,6 +621,21 @@ fn a_rejected_client_certificate_fails_at_the_request() {
     );
 }
 
+/// What the test below relies on, checked on its own: quickly refused, not
+/// silently dropped (a bound socket that does not listen is, on macOS).
+#[test]
+fn the_closed_port_refuses_connections_at_once() {
+    let (_reserved, port) = support::closed_port();
+    let started = std::time::Instant::now();
+    let err = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
 #[test]
 fn a_closed_port_fails_at_the_tcp_connection() {
     let pki = TestPki::new("Jakub's Fantastic Test CA");

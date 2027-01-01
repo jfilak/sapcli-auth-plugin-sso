@@ -23,16 +23,35 @@ use rustls::{
 pub const SESSION_COOKIE: &str = "SAP_SESSIONID_FAB_100=VICTORIOUS%3D; path=/; secure; HttpOnly";
 pub const CONTEXT_COOKIE: &str = "sap-usercontext=sap-client=100; path=/";
 
-/// A port on 127.0.0.1 nothing listens on: connecting is refused. The port
-/// stays reserved while the returned socket lives (it is bound, but does not
-/// listen), so no concurrent test can start listening on it in between.
-pub fn closed_port() -> (socket2::Socket, u16) {
-    use socket2::{Domain, Socket, Type};
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-    let any_port: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-    socket.bind(&any_port.into()).unwrap();
-    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
-    (socket, port)
+/// Keeps the port of [`closed_port`] reserved while it lives.
+pub struct ReservedPort {
+    _listener: TcpListener,
+    _client: TcpStream,
+    _server: TcpStream,
+}
+
+/// A port on 127.0.0.1 nothing listens on: connecting is refused at once,
+/// and the port stays reserved while the returned guard lives, so no
+/// concurrent test can start listening on it in between.
+///
+/// The port is the local end of an established connection: in use, so the
+/// kernel picks it for no other socket bound to port 0 (as every test binds),
+/// but not listening, so a new connection to it matches no socket and is
+/// reset, on Linux and macOS alike. (A socket that is bound but does not listen does not do: macOS
+/// drops the SYN silently, and the connection times out.)
+pub fn closed_port() -> (ReservedPort, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let port = client.local_addr().unwrap().port();
+    (
+        ReservedPort {
+            _listener: listener,
+            _client: client,
+            _server: server,
+        },
+        port,
+    )
 }
 
 /// A test CA and a server certificate for 127.0.0.1 / localhost signed by it.
